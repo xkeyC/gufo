@@ -464,6 +464,53 @@ void TestExpectContinue() {
                413);
 }
 
+void TestCacheGaugeMetrics() {
+  RunningServer server;
+  const auto metrics = [&] {
+    const auto response = server.Send("GET /metrics HTTP/1.1\r\n\r\n");
+    ExpectStatus(response, 200);
+    return response;
+  };
+  // A backend without a component cache exports no cache gauges.
+  assert(metrics().find("gufo_cache_") == std::string::npos);
+
+  gufo::server::ComponentCacheGauges gauges;
+  gauges.ram_bytes = 2147483648;
+  gauges.ram_peak_bytes = 3221225472;
+  gauges.ram_budget_bytes = 20794322944;
+  server.backend->cache = gauges;
+  auto response = metrics();
+  assert(response.find("gufo_cache_ram_bytes 2147483648\n") !=
+         std::string::npos);
+  assert(response.find("gufo_cache_ram_peak_bytes 3221225472\n") !=
+         std::string::npos);
+  assert(response.find("gufo_cache_ram_budget_bytes 20794322944\n") !=
+         std::string::npos);
+  // Without the disk tier its gauges stay out.
+  assert(response.find("gufo_cache_disk_") == std::string::npos);
+
+  gauges.disk_enabled = true;
+  gauges.disk_bytes = 9126805504;
+  gauges.disk_capacity_bytes = 137438953472;
+  gauges.disk_writes = 31;
+  gauges.disk_write_failures = 1;
+  gauges.disk_writes_pending = 2;
+  server.backend->cache = gauges;
+  response = metrics();
+  assert(response.find("gufo_cache_disk_bytes 9126805504\n") !=
+         std::string::npos);
+  assert(response.find("gufo_cache_disk_capacity_bytes 137438953472\n") !=
+         std::string::npos);
+  assert(response.find("# TYPE gufo_cache_disk_writes_total counter\n") !=
+         std::string::npos);
+  assert(response.find("gufo_cache_disk_writes_total 31\n") !=
+         std::string::npos);
+  assert(response.find("gufo_cache_disk_write_failures_total 1\n") !=
+         std::string::npos);
+  assert(response.find("gufo_cache_disk_writes_pending 2\n") !=
+         std::string::npos);
+}
+
 void TestFallbackBackendMetrics() {
   namespace metrics = gufo::server::detail;
   RunningServer server;
@@ -4061,6 +4108,7 @@ int main() {
   TestFramingAndMetrics();
   TestExpectContinue();
   TestFallbackBackendMetrics();
+  TestCacheGaugeMetrics();
   TestLlamaProps();
   TestApplyTemplate();
   TestLlamaTokenize();

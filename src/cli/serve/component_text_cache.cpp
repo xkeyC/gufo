@@ -1583,6 +1583,27 @@ std::size_t ComponentTextCache::ram_budget() const noexcept {
   return impl_->budget;
 }
 
+ComponentCacheGauges ComponentTextCache::Gauges() const {
+  ComponentCacheGauges gauges;
+  // The ledger, the disk store and the queue lock their own state.
+  const auto ledger = impl_->ledger.Snapshot();
+  gauges.ram_bytes = ledger.ram_bytes;
+  gauges.ram_peak_bytes = ledger.peak_ram_bytes;
+  gauges.ram_budget_bytes = impl_->budget;
+  if (impl_->disk) {
+    gauges.disk_enabled = true;
+    gauges.disk_bytes = impl_->disk->Stats().managed_bytes;
+    gauges.disk_capacity_bytes = impl_->disk_capacity;
+  }
+  if (impl_->queue) {
+    const auto queue = impl_->queue->Stats();
+    gauges.disk_writes = queue.completed;
+    gauges.disk_write_failures = queue.failed;
+    gauges.disk_writes_pending = queue.pending;
+  }
+  return gauges;
+}
+
 std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::span<const ContinuationToken> prompt,
     const std::function<bool()>& cancelled,

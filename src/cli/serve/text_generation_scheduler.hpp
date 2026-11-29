@@ -171,6 +171,8 @@ public:
   /// Null unless sessions share their demand-mapped state (#715).
   [[nodiscard]] std::optional<TextGenerationBackend::SharedState>
   SharedStateSnapshot() const;
+  /// Prompt cache occupancy of the runner pool.
+  [[nodiscard]] ComponentCacheGauges CacheGaugesSnapshot() const;
 
   [[nodiscard]] Request Submit(std::vector<TextRunnerToken> prompt,
                                std::size_t max_tokens,

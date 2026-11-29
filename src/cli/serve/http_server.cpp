@@ -1244,6 +1244,41 @@ HttpResponse LlamaMetrics(const HttpRequest&, TextGenerationBackend& b) {
         << "gufo_shared_state_preemptions_total " << shared->preemptions
         << "\n";
   }
+  if (const auto cache = b.cache_gauges()) {
+    out << "# HELP gufo_cache_ram_bytes Host RAM the prompt cache holds\n"
+        << "# TYPE gufo_cache_ram_bytes gauge\n"
+        << "gufo_cache_ram_bytes " << cache->ram_bytes << "\n"
+        << "# HELP gufo_cache_ram_peak_bytes Most host RAM the prompt cache "
+           "has held\n"
+        << "# TYPE gufo_cache_ram_peak_bytes gauge\n"
+        << "gufo_cache_ram_peak_bytes " << cache->ram_peak_bytes << "\n"
+        << "# HELP gufo_cache_ram_budget_bytes Host RAM the prompt cache may "
+           "retain\n"
+        << "# TYPE gufo_cache_ram_budget_bytes gauge\n"
+        << "gufo_cache_ram_budget_bytes " << cache->ram_budget_bytes << "\n";
+    if (cache->disk_enabled) {
+      out << "# HELP gufo_cache_disk_bytes Bytes the disk cache tier holds\n"
+          << "# TYPE gufo_cache_disk_bytes gauge\n"
+          << "gufo_cache_disk_bytes " << cache->disk_bytes << "\n"
+          << "# HELP gufo_cache_disk_capacity_bytes Disk cache tier budget\n"
+          << "# TYPE gufo_cache_disk_capacity_bytes gauge\n"
+          << "gufo_cache_disk_capacity_bytes " << cache->disk_capacity_bytes
+          << "\n"
+          << "# HELP gufo_cache_disk_writes_total Checkpoints written to the "
+             "disk tier\n"
+          << "# TYPE gufo_cache_disk_writes_total counter\n"
+          << "gufo_cache_disk_writes_total " << cache->disk_writes << "\n"
+          << "# HELP gufo_cache_disk_write_failures_total Checkpoint writes "
+             "that failed\n"
+          << "# TYPE gufo_cache_disk_write_failures_total counter\n"
+          << "gufo_cache_disk_write_failures_total "
+          << cache->disk_write_failures << "\n"
+          << "# HELP gufo_cache_disk_writes_pending Checkpoint writes queued\n"
+          << "# TYPE gufo_cache_disk_writes_pending gauge\n"
+          << "gufo_cache_disk_writes_pending " << cache->disk_writes_pending
+          << "\n";
+    }
+  }
   if (const auto budget = b.prompt_admission_budget()) {
     out << "# HELP gufo_prompt_state_budget_bytes Host RAM prompt state may "
            "claim before admission refuses\n"

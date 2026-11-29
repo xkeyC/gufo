@@ -200,6 +200,8 @@ public:
   [[nodiscard]] std::size_t capacity() const noexcept;
   // RAM the cache may retain after host limits; zero with the RAM cache off.
   [[nodiscard]] std::size_t ram_budget() const noexcept;
+  // Current occupancy of both tiers; safe to call from any thread.
+  [[nodiscard]] ComponentCacheGauges Gauges() const;
 
 private:
   std::unique_ptr<Impl> impl_;

@@ -13,6 +13,19 @@
 #include "src/core/json.hpp"
 
 namespace gufo::server {
+/// Prompt cache occupancy for /metrics: global gauges, not per request.
+struct ComponentCacheGauges {
+  /// Host RAM the cache holds now and its peak since start.
+  std::size_t ram_bytes{}, ram_peak_bytes{};
+  /// RAM the cache may retain after host limits; zero with the RAM cache off.
+  std::size_t ram_budget_bytes{};
+  bool disk_enabled{};
+  /// Bytes the disk tier manages in its directory, and its --cache-disk-bytes.
+  std::size_t disk_bytes{}, disk_capacity_bytes{};
+  /// Checkpoint writes to the disk tier: finished, failed and queued.
+  std::uint64_t disk_writes{}, disk_write_failures{};
+  std::size_t disk_writes_pending{};
+};
 struct ComponentCacheMetrics {
   std::string reuse{"none"};
   std::uint32_t selection_reason{};

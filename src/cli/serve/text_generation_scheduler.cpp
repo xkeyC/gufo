@@ -2965,6 +2965,10 @@ TextGenerationScheduler::SharedStateSnapshot() const {
   };
 }
 
+ComponentCacheGauges TextGenerationScheduler::CacheGaugesSnapshot() const {
+  return impl_->runner_pool->CacheGauges();
+}
+
 TextGenerationScheduler::Request TextGenerationScheduler::Submit(
     std::vector<TextRunnerToken> prompt, std::size_t max_tokens,
     const sampling::SamplingConfig& sampling,

@@ -364,6 +364,11 @@ public:
   [[nodiscard]] virtual std::optional<SharedState> shared_state() const {
     return std::nullopt;
   }
+  /// Prompt cache occupancy (RAM and disk tiers), when the backend has one.
+  [[nodiscard]] virtual std::optional<ComponentCacheGauges> cache_gauges()
+      const {
+    return std::nullopt;
+  }
   /// Whether the loaded backend accepts image inputs in chat requests.
   [[nodiscard]] virtual bool supports_images() const { return false; }
   /// The served model file and build revision, as llama-server's /props

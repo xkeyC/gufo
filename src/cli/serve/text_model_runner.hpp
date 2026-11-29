@@ -257,6 +257,8 @@ public:
   [[nodiscard]] bool ExtendState(Request& request, std::size_t tokens);
   /// Charged state bytes ReclaimState could free.
   [[nodiscard]] std::size_t ReclaimableStateBytes() const;
+  /// Prompt cache occupancy (component cache) for /metrics.
+  [[nodiscard]] ComponentCacheGauges CacheGauges() const;
   [[nodiscard]] Request Acquire(std::vector<TextRunnerToken> prompt,
                                 const CancellationCheck& is_cancelled = {});
   /// Longest RAM-retained prefix of prompt that Acquire could reuse, without

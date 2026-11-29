@@ -98,6 +98,11 @@ public:
     return prompt_budget;
   }
   std::optional<PromptAdmissionBudget> prompt_budget;
+  std::optional<gufo::server::ComponentCacheGauges> cache_gauges()
+      const override {
+    return cache;
+  }
+  std::optional<gufo::server::ComponentCacheGauges> cache;
   std::string model_path() const override { return served_path; }
   std::string build_info() const override { return served_build; }
   std::string served_path;

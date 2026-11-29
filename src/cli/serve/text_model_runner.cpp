@@ -2005,6 +2005,10 @@ bool TextRunnerPool::shared_state() const noexcept {
   return impl_->component_cache->shared_state();
 }
 
+ComponentCacheGauges TextRunnerPool::CacheGauges() const {
+  return impl_->component_cache->Gauges();
+}
+
 std::optional<std::size_t> TextRunnerPool::StateClaimTokens(
     std::size_t prompt_tokens, std::size_t max_new_tokens) const {
   const std::size_t context = impl_->validated.descriptor.max_context;

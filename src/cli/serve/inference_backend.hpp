@@ -115,6 +115,8 @@ public:
   [[nodiscard]] std::uint32_t max_context() const override;
   [[nodiscard]] std::vector<SessionState> session_states() const override;
   [[nodiscard]] std::optional<SharedState> shared_state() const override;
+  [[nodiscard]] std::optional<ComponentCacheGauges> cache_gauges()
+      const override;
   [[nodiscard]] std::optional<PromptAdmissionBudget> prompt_admission_budget()
       const override;
   [[nodiscard]] ReasoningOptions reasoning_defaults() const override;

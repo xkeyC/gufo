@@ -192,7 +192,10 @@ a hung GPU, which fails nothing, into the same exit.
 
 `/metrics` exports llama-server's Prometheus counters: tokens processed and
 generated, cached prompt tokens, speeds, queue depth and speculative
-acceptance. `/slots` shows what each session is doing, `/props` which model,
+acceptance. With a prompt cache, `gufo_cache_ram_bytes`,
+`gufo_cache_ram_budget_bytes` and, with `--cache-disk`, `gufo_cache_disk_bytes`,
+`gufo_cache_disk_capacity_bytes` and the disk writes report how full each tier
+is. `/slots` shows what each session is doing, `/props` which model,
 build and settings are running, and `POST /apply-template` the prompt a chat
 request becomes. [Troubleshooting](troubleshooting.md) covers the logs.
 
