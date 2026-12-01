@@ -3,8 +3,10 @@
 #include <gufo/cache_manifest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <iterator>
 #include <limits>
@@ -18,6 +20,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -931,23 +934,67 @@ struct DiskStore::Impl {
     }
     return true;
   }
-  bool Referenced(const platform::Directory& directory, DiskFileId id) const {
+  // A file a manifest can name: its own manifest and use record (kEntry), a
+  // shared chunk, or a private tail/state payload.
+  enum class FileKind : std::uint8_t { kEntry, kChunk, kPrivate };
+  using FileKey = std::pair<FileKind, DiskFileId>;
+  struct FileKeyHash {
+    std::size_t operator()(const FileKey& key) const noexcept {
+      std::uint64_t low{}, high{};
+      std::memcpy(&low, key.second.data(), sizeof(low));
+      std::memcpy(&high, key.second.data() + sizeof(low), sizeof(high));
+      return static_cast<std::size_t>(
+          low ^ (high * 0x9e3779b97f4a7c15ULL) ^
+          static_cast<std::uint64_t>(key.first));
+    }
+  };
+  using FileKeys = std::unordered_set<FileKey, FileKeyHash>;
+  std::optional<FileKind> KindOf(const platform::Directory& directory) const {
+    if (&directory == &manifests || &directory == &uses)
+      return FileKind::kEntry;
+    if (&directory == &chunks)
+      return FileKind::kChunk;
+    if (&directory == &private_files)
+      return FileKind::kPrivate;
+    return std::nullopt;  // temporary files are never retained
+  }
+  template <typename Visit>
+  void VisitRetainedFiles(Visit&& visit) const {
     for (const auto& entry : entries) {
-      if ((&directory == &manifests || &directory == &uses) &&
-          entry.file_ == id)
-        return true;
+      if (!visit(FileKey{FileKind::kEntry, entry.file_}))
+        return;
       for (const auto& c : entry.manifest_->components) {
-        if (&directory == &chunks)
-          for (const auto& p : c.chunks)
-            if (p.file == id)
-              return true;
-        if (&directory == &private_files)
-          for (auto p : {c.tail, c.private_state})
-            if (p && p->file == id)
-              return true;
+        for (const auto& p : c.chunks)
+          if (!visit(FileKey{FileKind::kChunk, p.file}))
+            return;
+        for (auto p : {c.tail, c.private_state})
+          if (p && !visit(FileKey{FileKind::kPrivate, p->file}))
+            return;
       }
     }
-    return false;
+  }
+  // Every file a retained manifest names, gathered in one pass over the
+  // index. Asking per file instead rescans every manifest each time, which is
+  // quadratic in the tier's size: once a large tier was full, each eviction
+  // kept a core busy for seconds to minutes. Callers hold the I/O lock, so
+  // the index cannot change while they use the result.
+  FileKeys ReferencedFiles() const {
+    FileKeys referenced;
+    VisitRetainedFiles([&](const FileKey& key) {
+      referenced.insert(key);
+      return true;
+    });
+    return referenced;
+  }
+  // Removes from `candidates` the files a retained manifest still names, in
+  // one pass that stops once none are left.
+  void DropReferenced(FileKeys& candidates) const {
+    if (candidates.empty())
+      return;
+    VisitRetainedFiles([&](const FileKey& key) {
+      candidates.erase(key);
+      return !candidates.empty();
+    });
   }
   void RequireRecovered() const {
     if (recovery_required)
@@ -961,9 +1008,15 @@ struct DiskStore::Impl {
     recovery_required = true;
     // Even invalid manifests are removed and that removal made durable before
     // dependencies: a crash must never resurrect a manifest with deleted bytes.
+    const auto referenced = ReferencedFiles();
+    const auto retained = [&](const platform::Directory& directory,
+                              DiskFileId id) {
+      const auto kind = KindOf(directory);
+      return kind && referenced.contains({*kind, id});
+    };
     Scan(manifests, [&](const auto& name, const auto&) {
       auto id = ParseName(name);
-      if (id && !Referenced(manifests, *id))
+      if (id && !retained(manifests, *id))
         Remove(manifests, name);
     });
     Sync(manifests);
@@ -971,7 +1024,7 @@ struct DiskStore::Impl {
          {&chunks, &private_files, &temporary, &uses}) {
       Scan(*directory, [&](const auto& name, const auto&) {
         auto id = ParseName(name);
-        if (id && !Referenced(*directory, *id))
+        if (id && !retained(*directory, *id))
           Remove(*directory, name);
       });
       Sync(*directory);
@@ -1984,14 +2037,18 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   try {
     Remove(manifests, DiskFileName(retired.file_));
     Sync(manifests);
+    FileKeys orphans;
     for (const auto& c : retired.manifest_->components) {
       for (const auto& p : c.chunks)
-        if (!Referenced(chunks, p.file))
-          Remove(chunks, DiskFileName(p.file));
+        orphans.insert({FileKind::kChunk, p.file});
       for (auto p : {c.tail, c.private_state})
-        if (p && !Referenced(private_files, p->file))
-          Remove(private_files, DiskFileName(p->file));
+        if (p)
+          orphans.insert({FileKind::kPrivate, p->file});
     }
+    DropReferenced(orphans);
+    for (const auto& [kind, file] : orphans)
+      Remove(kind == FileKind::kChunk ? chunks : private_files,
+             DiskFileName(file));
     if (Remove(uses, DiskFileName(retired.file_)))
       Sync(uses);
     Sync(chunks);

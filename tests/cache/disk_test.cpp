@@ -638,6 +638,49 @@ void SharedDependencyRecovery() {
   }
   assert(ledger.Snapshot().total_bytes == 0);
 }
+// Retiring one owner of a shared chunk keeps it for the others, and equal IDs
+// in the chunk and private namespaces stay distinct. Startup reclamation
+// removes only files no manifest names.
+void RetireKeepsSharedDependencies() {
+  Directory d;
+  {
+    DiskStore init(ledger, d.path, UINT64_MAX);
+  }
+  const auto chunk = [&](unsigned id) {
+    return d.path / "v2/chunks" / DiskFileName(Id(id));
+  };
+  const auto private_file = [&](unsigned id) {
+    return d.path / "v2/private" / DiskFileName(Id(id));
+  };
+  for (unsigned i = 0; i < 3; ++i) {
+    auto m = Manifest();
+    m.checkpoint = {7 + i};
+    m.components[0].tail->file = Id(10 + i);
+    // Owner 0's private state shares its ID with the shared chunk.
+    m.components[1].private_state->file = Id(i ? 20 + i : 1);
+    Payloads(d.path, m);
+    Put(d.path, m, 100 + i);
+  }
+  const std::array<std::uint8_t, 8> orphan{1};
+  Write(chunk(90), orphan);
+  Write(private_file(91), orphan);
+  DiskStore store(ledger, d.path, UINT64_MAX);
+  store.ReclaimOrphans();
+  store.WaitForReclamation();
+  assert(store.Entries().size() == 3);
+  assert(!fs::exists(chunk(90)) && !fs::exists(private_file(91)));
+  assert(fs::exists(chunk(1)) && fs::exists(private_file(1)));
+
+  assert(store.Retire({7}));
+  assert(fs::exists(chunk(1)));
+  assert(!fs::exists(private_file(1)) && !fs::exists(private_file(10)));
+  assert(fs::exists(private_file(11)) && fs::exists(private_file(21)));
+  assert(store.Retire({8}));
+  assert(fs::exists(chunk(1)) && !fs::exists(private_file(11)));
+  assert(store.Retire({9}));
+  assert(!fs::exists(chunk(1)) && !fs::exists(private_file(22)));
+  assert(store.Entries().empty() && store.Stats().managed_bytes == 0);
+}
 void UnavailableOwnersDoNotConflict() {
   // Availability filtering precedes both canonical-reference validation and
   // duplicate checkpoint IDs. An unavailable owner's claims cannot poison a
@@ -1426,6 +1469,7 @@ int main() {
   AllConflictOwners();
   MissingDependenciesAndRestart();
   SharedDependencyRecovery();
+  RetireKeepsSharedDependencies();
   UnavailableOwnersDoNotConflict();
   BudgetAndDirectories();
   ManagedUsageRequiresPayloadMetadata();
