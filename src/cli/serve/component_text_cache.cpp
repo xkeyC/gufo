@@ -1367,8 +1367,19 @@ struct ComponentTextCache::Impl {
                                                 "reason=") +
                                         error.what());
             }
-            const std::lock_guard lock(mutex);
-            return LogDiskEviction(catalog->EvictOne(), "admission");
+            cache::DiskStore::Retirement deletion;
+            cache::DiskEviction eviction;
+            {
+              const std::lock_guard lock(mutex);
+              eviction = catalog->EvictOne(&deletion);
+            }
+            // Removing a large checkpoint unlinks and syncs thousands of
+            // files. Do it without the cache lock that request admission and
+            // /metrics take: the store keeps its own I/O lock until the files
+            // are gone, so nothing republishes them first and the retried
+            // publication sees the freed bytes.
+            deletion.Finish();
+            return LogDiskEviction(eviction, "admission");
           });
     }
     if (queue && ram_enabled)

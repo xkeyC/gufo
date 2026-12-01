@@ -521,7 +521,7 @@ struct DiskCatalog::Impl {
   }
   // Retire the best ranked untried record. Later calls continue along the
   // same ranking, which retirements leave slightly stale.
-  DiskEviction RetireRanked() {
+  DiskEviction RetireRanked(DiskStore::Retirement* deferred = nullptr) {
     while (true) {
       auto record = records.end();
       for (auto it = records.begin(); it != records.end(); ++it) {
@@ -538,8 +538,17 @@ struct DiskCatalog::Impl {
       // table.
       record->second.eviction_order.fill(UINT64_MAX);
       auto description = record->second.description;
-      auto result = store->TryRetire(description->Manifest().checkpoint,
-                                     description->Epoch());
+      DiskRetireResult result;
+      if (deferred) {
+        auto retirement = store->TryBeginRetire(
+            description->Manifest().checkpoint, description->Epoch());
+        result = retirement.Result();
+        if (result == DiskRetireResult::kRetired)
+          *deferred = std::move(retirement);
+      } else {
+        result = store->TryRetire(description->Manifest().checkpoint,
+                                  description->Epoch());
+      }
       if (result == DiskRetireResult::kBusy)
         return {};
       if (result == DiskRetireResult::kPinned)
@@ -787,9 +796,9 @@ void DiskCatalog::Touch(CheckpointId id) {
 void DiskCatalog::FlushUses() {
   impl_->FlushUses();
 }
-DiskEviction DiskCatalog::EvictOne() {
+DiskEviction DiskCatalog::EvictOne(DiskStore::Retirement* deferred) {
   impl_->Rank();
-  return impl_->RetireRanked();
+  return impl_->RetireRanked(deferred);
 }
 void DiskCatalog::Invalidate(bool private_file, DiskFileId file) {
   impl_->store->InvalidateDependency(private_file, file);

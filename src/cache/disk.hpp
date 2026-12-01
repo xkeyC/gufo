@@ -350,6 +350,33 @@ public:
   // manifest before releasing any dependency; shared chunks remain referenced.
   bool Retire(CheckpointId);
   [[nodiscard]] DiskRetireResult TryRetire(CheckpointId, std::uint64_t epoch);
+  // A retirement whose index claim is already gone and whose files go when
+  // Finish() runs. Until then it holds the store's I/O lock, so nothing can
+  // publish those files again or count their bytes as free, while the caller
+  // releases its own locks before the unlinks and syncs, which take seconds
+  // for a large checkpoint. Destruction finishes an unfinished retirement and
+  // swallows its error; the store then requires orphan recovery as after a
+  // failed Retire.
+  class Retirement {
+  public:
+    Retirement();
+    Retirement(Retirement&&) noexcept;
+    Retirement& operator=(Retirement&&) noexcept;
+    ~Retirement();
+    [[nodiscard]] DiskRetireResult Result() const { return result_; }
+    // Removes the files and releases the I/O lock; throws as Retire does.
+    // Does nothing once finished or when nothing was retired.
+    void Finish();
+
+  private:
+    friend class DiskStore;
+    struct State;
+    std::unique_ptr<State> state_;
+    DiskRetireResult result_{DiskRetireResult::kMissing};
+  };
+  // TryRetire, except that a retired checkpoint's files are removed by the
+  // result's Finish().
+  [[nodiscard]] Retirement TryBeginRetire(CheckpointId, std::uint64_t epoch);
   // Explicitly schedule a worker after complete startup discovery. Errors are
   // delivered by WaitForReclamation(); destruction joins the worker.
   void ReclaimOrphans();

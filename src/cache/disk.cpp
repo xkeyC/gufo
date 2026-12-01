@@ -468,6 +468,9 @@ struct DiskStore::Impl {
   std::uint64_t next_epoch{1};
   DiskTokenStorage token_storage;
   DiskRetireResult Retire(CheckpointId, std::uint64_t);
+  DiskRetireResult Detach(CheckpointId, std::uint64_t,
+                          std::optional<DurableEntry>& retired);
+  void Delete(const DurableEntry& retired);
   mutable std::timed_mutex mutex;
   mutable std::mutex index_mutex;
   mutable std::mutex stats_mutex;
@@ -2019,6 +2022,17 @@ DiskReadPin DiskStore::Pin(CheckpointId id, std::uint64_t epoch) const {
   return pin;
 }
 DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
+  std::optional<DurableEntry> retired;
+  const auto result = Detach(id, epoch, retired);
+  if (retired)
+    Delete(*retired);
+  return result;
+}
+// Takes the entry out of the index; the caller holds the I/O lock until
+// Delete removes its files.
+DiskRetireResult DiskStore::Impl::Detach(
+    CheckpointId id, std::uint64_t epoch,
+    std::optional<DurableEntry>& retired) {
   RequireRecovered();
   std::unique_lock index_guard(index_mutex);
   auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
@@ -2031,9 +2045,11 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   // Remove the index claim before attempting unlink: an I/O error can report
   // an uncertain outcome even when the directory entry has disappeared. Keep
   // dependencies untouched until the manifest-directory barrier succeeds.
-  auto retired = std::move(*it);
+  retired.emplace(std::move(*it));
   entries.erase(it);
-  index_guard.unlock();
+  return DiskRetireResult::kRetired;
+}
+void DiskStore::Impl::Delete(const DurableEntry& retired) {
   try {
     Remove(manifests, DiskFileName(retired.file_));
     Sync(manifests);
@@ -2053,7 +2069,6 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
       Sync(uses);
     Sync(chunks);
     Sync(private_files);
-    return DiskRetireResult::kRetired;
   } catch (...) {
     // Both checkpoint identities and freed payload capacity remain uncertain
     // until every deletion has crossed its directory durability barrier.
@@ -2071,6 +2086,49 @@ DiskRetireResult DiskStore::TryRetire(CheckpointId id, std::uint64_t epoch) {
   if (!guard.owns_lock())
     return DiskRetireResult::kBusy;
   return impl_->Retire(id, epoch);
+}
+struct DiskStore::Retirement::State {
+  DiskStore::Impl* impl;
+  std::unique_lock<std::timed_mutex> guard;
+  std::optional<DurableEntry> retired;
+  ~State() {
+    if (!retired)
+      return;
+    try {
+      impl->Delete(*retired);
+    } catch (...) {
+      // Delete marked the store as needing orphan recovery.
+    }
+  }
+};
+DiskStore::Retirement::Retirement() = default;
+DiskStore::Retirement::Retirement(Retirement&&) noexcept = default;
+DiskStore::Retirement& DiskStore::Retirement::operator=(
+    Retirement&&) noexcept = default;
+DiskStore::Retirement::~Retirement() = default;
+void DiskStore::Retirement::Finish() {
+  if (!state_)
+    return;
+  const auto state = std::move(state_);
+  const auto retired = std::move(state->retired);
+  state->retired.reset();
+  state->impl->Delete(*retired);
+}
+DiskStore::Retirement DiskStore::TryBeginRetire(CheckpointId id,
+                                                std::uint64_t epoch) {
+  Retirement retirement;
+  std::unique_lock guard(impl_->mutex, std::try_to_lock);
+  if (!guard.owns_lock()) {
+    retirement.result_ = DiskRetireResult::kBusy;
+    return retirement;
+  }
+  std::optional<DurableEntry> retired;
+  retirement.result_ = impl_->Detach(id, epoch, retired);
+  if (retired)
+    retirement.state_ = std::unique_ptr<Retirement::State>(
+        new Retirement::State{impl_.get(), std::move(guard),
+                              std::move(retired)});
+  return retirement;
 }
 void DiskStore::Invalidate(CheckpointId id, std::uint64_t epoch) {
   std::lock_guard guard(impl_->index_mutex);

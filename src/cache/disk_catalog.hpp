@@ -9,6 +9,7 @@
 #include <span>
 #include <vector>
 
+#include "src/cache/disk.hpp"
 #include "src/cache/prefix_index.hpp"
 
 namespace gufo::cache {
@@ -130,7 +131,10 @@ public:
   // Busy writers cause an immediate false result;
   // capacity is credited only after DiskStore's durable retirement succeeds.
   // Returns the retired entry, or an empty result when nothing was retired.
-  DiskEviction EvictOne();
+  // With `deferred`, which must hold no retirement, a retired checkpoint's
+  // files are removed when the caller finishes it, after releasing the lock
+  // that guards this catalog; the store's I/O lock stays held until then.
+  DiskEviction EvictOne(DiskStore::Retirement* deferred = nullptr);
   // Reverse dependency quarantine is immediate, with no I/O-lock wait. Retire
   // quarantined manifests at a later idle boundary after reader pins settle.
   void Invalidate(bool private_file, DiskFileId);

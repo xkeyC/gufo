@@ -681,6 +681,60 @@ void RetireKeepsSharedDependencies() {
   assert(!fs::exists(chunk(1)) && !fs::exists(private_file(22)));
   assert(store.Entries().empty() && store.Stats().managed_bytes == 0);
 }
+// A deferred retirement leaves the index at once but keeps its files, their
+// charge and the store's I/O lock until it finishes, or until destruction.
+void DeferredRetirement() {
+  Directory d;
+  {
+    DiskStore init(ledger, d.path, UINT64_MAX);
+  }
+  const auto private_file = [&](unsigned id) {
+    return d.path / "v2/private" / DiskFileName(Id(id));
+  };
+  for (unsigned i = 0; i < 2; ++i) {
+    auto m = Manifest();
+    m.checkpoint = {7 + i};
+    m.components[0].tail->file = Id(10 + i);
+    m.components[1].private_state->file = Id(20 + i);
+    Payloads(d.path, m);
+    Put(d.path, m, 100 + i);
+  }
+  DiskStore store(ledger, d.path, UINT64_MAX);
+  store.ReclaimOrphans();
+  store.WaitForReclamation();
+  const auto epoch = [&](unsigned id) {
+    for (const auto& entry : store.Entries())
+      if (entry.Manifest().checkpoint == CheckpointId{id})
+        return entry.Epoch();
+    assert(false);
+    return std::uint64_t{};
+  };
+  const auto before = store.Stats().managed_bytes;
+  {
+    auto retirement = store.TryBeginRetire({7}, epoch(7));
+    assert(retirement.Result() == DiskRetireResult::kRetired);
+    assert(store.Entries().size() == 1);
+    assert(fs::exists(private_file(10)) && fs::exists(private_file(20)));
+    assert(store.Stats().managed_bytes == before);
+    // The I/O lock is still held.
+    assert(store.TryRetire({8}, epoch(8)) == DiskRetireResult::kBusy);
+    retirement.Finish();
+    assert(!fs::exists(private_file(10)) && !fs::exists(private_file(20)));
+    assert(store.Stats().managed_bytes < before);
+    retirement.Finish();  // no-op
+  }
+  {
+    auto missing = store.TryBeginRetire({7}, 0);
+    assert(missing.Result() == DiskRetireResult::kMissing);
+    missing.Finish();
+    // Destruction finishes a retirement nobody finished.
+    auto retirement = store.TryBeginRetire({8}, epoch(8));
+    assert(retirement.Result() == DiskRetireResult::kRetired);
+  }
+  assert(!fs::exists(private_file(11)) && !fs::exists(private_file(21)));
+  assert(!fs::exists(d.path / "v2/chunks" / DiskFileName(Id(1))));
+  assert(store.Entries().empty() && store.Stats().managed_bytes == 0);
+}
 void UnavailableOwnersDoNotConflict() {
   // Availability filtering precedes both canonical-reference validation and
   // duplicate checkpoint IDs. An unavailable owner's claims cannot poison a
@@ -1470,6 +1524,7 @@ int main() {
   MissingDependenciesAndRestart();
   SharedDependencyRecovery();
   RetireKeepsSharedDependencies();
+  DeferredRetirement();
   UnavailableOwnersDoNotConflict();
   BudgetAndDirectories();
   ManagedUsageRequiresPayloadMetadata();
