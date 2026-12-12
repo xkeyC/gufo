@@ -34,6 +34,39 @@ inkling2_oracle --model GGUF --ids ids.bin --ref ref.bin --n 9300 --out ours.bin
 python3 src/models/inkling2/tests/oracle/compare_dumps.py ref.bin ours.bin 1024 4096 8192
 ```
 
+### Text adapters
+
+As of December 11, 2026: the same comparison with a GGUF LoRA applied on both
+sides (llama.cpp `1579b025`, CPU backend; Gufo `712900ff`) over 512 tokens of
+English documentation prose. "Pi" is a GGUF holding only the `attn_output`
+factor tensors (rank 48) and the metadata of AtomicChat's published
+`Inkling-2-Mini-Pi-LoRA-F16.gguf`; Gufo rejects that file's `attn_q`, `attn_k`
+and `attn_v` factors. The synthetic adapters are seeded rank-8 Gaussian
+factors for `token_embd` and every block's `ffn_down_exps`; the strong ones
+have four times the update.
+
+| Adapter | Gufo prefill | Gufo decode path | Gufo prefill against stock llama.cpp |
+| --- | --- | --- | --- |
+| none | 2.633e-3 | 2.914e-3 | |
+| Pi `attn_output` | 2.752e-3 | 2.897e-3 | 1.560e-2 |
+| synthetic | 2.064e-3 | 1.858e-3 | 4.025e-3 |
+| synthetic, strong | 3.304e-3 | 3.368e-3 | 1.804e-2 |
+| synthetic, strong, second seed | 2.807e-3 | | 1.655e-2 |
+
+Mean KL; top-1 agreement stays between 98.05% and 99.02%. Against the adapted
+reference, Gufo's error stays near the stock 2.6e-3 to 2.9e-3, while the
+update moves the logits about 2 to 6 times as far. Over 128-token ranges the
+stock error alone varies from 6.9e-4 to 4.2e-3; the strong adapter's higher
+mean comes from its last range (6.1e-3, one position at 0.146), and its
+second seed does not repeat it. `inkling2_text_lora_test` checks each update
+kernel against an FP64 reference of the factors (maximum absolute error
+7.90e-8).
+
+```sh
+llama_dump GGUF ids.bin ref.bin 16 512 - 0 ADAPTER.gguf
+inkling2_oracle --model GGUF --ids ids.bin --ref ref.bin --n 512 --out ours.bin --lora ADAPTER.gguf [--single]
+```
+
 ## Tokenizer and template
 
 The whole WikiText-2 test set tokenizes to the same 312,991 ids as
@@ -51,8 +84,8 @@ Each holds bit for bit and is checked by a test:
 | A restore continues as the uninterrupted session, also into a used slot | `inkling2_cache_test`, 48 tokens after 8,792 |
 | Layered prefill, with decodes or prefills in its yields, equals an unsplit run | `inkling2_cache_test`, `inkling2_spec_test` (7 sessions decoding in an 8th's yields) |
 | Batched decode of 2–8 sessions equals each session alone | `inkling2_spec_test`, `inkling2_bench --verify` |
-| DSpark verification rows (2–64) equal one-token decodes; greedy and seeded sampled DSpark output equals AR | `inkling2_spec_test --dspark`, `inkling2_bench --spec`; HTTP hashes |
-| The drafter's proposals after a restore equal those of a session that prefilled | `inkling2_cache_test --dspark` |
+| Verification rows (2–64) equal one-token decodes; greedy and seeded sampled drafted output equals AR | `inkling2_spec_test --draft`, `inkling2_bench --spec`; HTTP hashes |
+| The drafter's proposals after a restore equal those of a session that prefilled | `inkling2_cache_test --draft` |
 
 Chunk invariance needs two kernel rules on gfx1151. First, prefill attention's
 16-key softmax steps start at absolute multiples of 16. Second,

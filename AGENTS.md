@@ -2,8 +2,11 @@
 
 ## Platform and build
 
-Production packages target Linux x86-64 AMD Strix Halo (`gfx1151`); Windows
-is a supported native build target for development. CMake owns
+Production packages target Linux x86-64 on an AMD RDNA 3.5 integrated GPU:
+`gfx1151` (Strix Halo) or `gfx1150` (Strix Point); Windows is a supported native
+build target for development. The part is chosen at configure time with
+`-DCMAKE_HIP_ARCHITECTURES`; the default is `gfx1151`, and the Nix package
+builds both. CMake owns
 compiler flags, dependencies and installation; Nix supplies the pinned toolchain.
 Linux source-build prerequisites are in [docs/install.md](docs/install.md#build-from-source).
 
@@ -98,12 +101,13 @@ quality; successful optimizations become the default, without extra switches.
 ## Development
 
 - Keep model code, tests, tools and numerical contracts with their model.
-- Follow [src/core/rust/AGENTS.md](src/core/rust/AGENTS.md) for Rust components.
+- Follow [src/AGENTS.md](src/AGENTS.md) for where code goes and the layout rules CI enforces.
+- Follow [src/platform/ffi/rust_bundle/AGENTS.md](src/platform/ffi/rust_bundle/AGENTS.md) for Rust components.
 - Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.
 - Use the shared Qwen control-token constants for framing; see
   [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their definitions
   when reviewing or changing behavior, and keep reference fixtures independent.
-- Put Windows-specific code in `src/core/platform/`: one leaf per OS facility
+- Put Windows-specific code in `src/platform/os/`: one leaf per OS facility
   (files, pages, sockets), whose sources may branch on `_WIN32` or split into
   `<leaf>_posix.cpp`/`<leaf>_windows.cpp` selected in CMake. Outside it and
   vendored code, call the leaf, with no `windows.h` or `_WIN32`/`_MSC_VER`

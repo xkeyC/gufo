@@ -14,6 +14,7 @@
 #include <functional>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/state.hpp>
+#include <gufo/ext/text.hpp>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -22,6 +23,10 @@
 #include <string>
 #include <vector>
 
+namespace gufo::hip {
+class DeviceLoraModel;
+struct DeviceLoraPlan;
+}  // namespace gufo::hip
 namespace gufo::mem {
 class Region;
 class SessionState;
@@ -29,7 +34,7 @@ class StateAccount;
 }  // namespace gufo::mem
 
 #include "src/models/inkling2/config.hpp"
-#include "src/models/inkling2/dspark.hpp"
+#include "src/models/inkling2/drafter.hpp"
 #include "src/models/inkling2/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -111,6 +116,11 @@ public:
   [[nodiscard]] bool has_logits() const {
     return logits_stale_ || !logits_.empty();
   }
+  [[nodiscard]] bool SameSelection(const Session& other) const;
+  /// The installed selection's digest (DeviceLoraPlan::identity); empty
+  /// without a selection.
+  [[nodiscard]] std::span<const std::uint8_t> selection_identity() const;
+  [[nodiscard]] bool adapted() const { return lora_ != nullptr; }
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
   /// Charges the global-attention K/V pages (mem::SessionState); null when
   /// the session has no demand-mapped state.
@@ -129,14 +139,19 @@ public:
 
 private:
   friend class Engine;
+  friend struct LoraTestAccess;
   friend class SessionStateAccess;  // export/import of the per-visit
                                     // state
   Session() = default;
+  // An active lease holds one reference to the engine's shared activity marker.
+  std::shared_ptr<const ext::TextLoraSelection> active_lease_;
+  std::unique_ptr<::gufo::hip::DeviceLoraPlan> lora_, retired_lora_;
+
   SessionHooks* hooks_ = nullptr;
   std::size_t pos_ = 0;
   std::size_t verify_rows_ = 0;  // rows of an uncommitted verification
   std::size_t verify_row0_ = 0;  // its first row in the verification step
-  Drafter::State draft_;         // DSpark context (Engine::AttachDrafter)
+  Drafter::State draft_;         // drafter context (Engine::AttachDrafter)
   std::size_t bytes_ = 0;
   mutable std::vector<float> logits_;
   // The logits of the last token on the device (Engine::Step and
@@ -168,22 +183,42 @@ public:
       std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
       std::string* error);
   ~Engine();
+  ext::TextLoraRegistration RegisterLora(const std::string& path);
+  [[nodiscard]] bool HasActiveLora() const {
+    return active_leases_.use_count() > 1;
+  }
+  /// A changed selection drops an uncommitted verification; the caller
+  /// resets a populated session.
+  bool InstallLora(Session&,
+                   std::shared_ptr<const ext::TextLoraSelection>) const;
+  [[nodiscard]] const ::gufo::hip::DeviceLoraModel& lora_model() const;
 
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
   [[nodiscard]] std::size_t session_bytes() const;
   /// The part of session_bytes() in demand-mapped regions (0 without them).
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
-  /// Tokens of one prefill pass. A pass costs about 115 ms however few tokens
-  /// it carries (every routed expert is dequantised once per visit), so wider
-  /// passes are faster per token; the activations and every session's window
-  /// rings grow with it. Prefill is bit-identical for any split.
-  static constexpr std::uint32_t kUbatch = 4096;
+  /// Most tokens of one prefill pass. A pass costs about 115 ms however few
+  /// tokens it carries (every routed expert is dequantised once per visit), so
+  /// wider passes are faster per token; the activations and every session's
+  /// window rings grow with it. Prefill is bit-identical for any split.
+  static constexpr std::uint32_t kUbatch = 6144;
+  /// Tokens of a pass that is not the last: a remainder of up to kUbatch
+  /// tokens runs as one pass instead of a full pass plus a short one.
+  static constexpr std::uint32_t kPassStride = 4096;
   [[nodiscard]] std::uint32_t ubatch() const { return ubatch_; }
+  /// Tokens of the next pass when `remaining` tokens are left to prefill.
+  [[nodiscard]] std::size_t NextPass(std::size_t remaining) const {
+    return remaining <= ubatch_ ? remaining
+                                : std::min<std::size_t>(kPassStride, ubatch_);
+  }
   [[nodiscard]] std::uint32_t max_context() const { return max_context_; }
-  /// Rows of one sliding-window ring (window + ubatch); the cache layer
-  /// sizes against it.
-  [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }
+  /// Rows of one sliding-window ring (window + ubatch; the window of a
+  /// DFlash2 drafter's layers, 2048, when one is attached, else 1024); the
+  /// cache layer sizes against it.
+  [[nodiscard]] std::uint32_t ring_rows() const {
+    return ring_window_ + ubatch_;
+  }
 
   [[nodiscard]] std::unique_ptr<Session> NewSession();
   void Reset(Session& s);
@@ -250,7 +285,7 @@ public:
   /// (up to 63 copied ones).
   static constexpr std::size_t kMaxVerifyRows = 64;
   /// Rows of a verification step of several sessions, in all.
-  static constexpr std::size_t kMaxBatchVerifyRows = 16;
+  static constexpr std::size_t kMaxBatchVerifyRows = 32;
   /// One decode step (one token each) for up to 8 distinct sessions under a
   /// single lock. The runner's `AdvanceBatch` calls it. M3: one graph launch
   /// reads the weights once for all tokens (GEMV -> small GEMM over the tokens,
@@ -260,8 +295,14 @@ public:
   /// kernels or INKLING2_NOBATCH is set. True when DecodeBatch can run several
   /// sessions as one step (otherwise it runs them one by one).
   [[nodiscard]] bool batch_capable() const;
+  [[nodiscard]] bool uses_generic_loop_messages() const;
+  // Runner calls can reuse the selection already checked before taking anchors.
+  // Direct engine callers validate all participants before writing any state.
+  enum class BatchSelection { Validate, Stock, Adapted };
   void DecodeBatch(std::span<Session* const> sessions,
-                   std::span<const std::int32_t> tokens);
+                   std::span<const std::int32_t> tokens,
+                   std::span<std::exception_ptr> failures = {},
+                   BatchSelection selection = BatchSelection::Validate);
   /// Per-row parameters for GPU-side linear sampling (temperature <= 0 skips
   /// the row).
   struct LinearSample {
@@ -279,7 +320,9 @@ public:
                        std::span<const bool> host, std::span<const float>* rows,
                        std::int32_t* argmax,
                        std::span<const LinearSample> linear = {},
-                       std::int32_t* sampled = nullptr);
+                       std::int32_t* sampled = nullptr,
+                       std::span<std::exception_ptr> failures = {},
+                       BatchSelection selection = BatchSelection::Validate);
 
   /// Speculative verification. `Verify` evaluates up to VerifyRows() tokens
   /// at the session's next positions in one step; row i's logits (`tokens`
@@ -310,7 +353,9 @@ public:
                    std::span<const std::int32_t> tokens,
                    std::span<const float>* logits, std::int32_t* argmax,
                    std::span<const LinearSample> linear = {},
-                   std::int32_t* sampled = nullptr);
+                   std::int32_t* sampled = nullptr,
+                   std::span<std::exception_ptr> failures = {},
+                   BatchSelection selection = BatchSelection::Validate);
   /// Copies rows [first, first + count) of the last Verify/DecodeBatchRows
   /// step's device logits into host memory on demand (e.g. when a constrained
   /// greedy argmax is rejected).
@@ -324,7 +369,7 @@ public:
                          std::span<const std::size_t> keeps,
                          std::span<const std::span<const float>> logits);
 
-  /// DSpark drafting. AttachDrafter loads the draft GGUF; call it before the
+  /// DFlash2 drafting. AttachDrafter loads the draft GGUF; call it before the
   /// first NewSession (sessions then also hold the draft context, which every
   /// Forward, DecodeBatch and CommitVerify extends). DraftReady: whether
   /// Propose can run at the session position; Propose writes up to `n`
@@ -332,6 +377,8 @@ public:
   /// position).
   [[nodiscard]] bool AttachDrafter(const std::string& path, std::string* error);
   [[nodiscard]] bool has_drafter() const;
+  /// The attached drafter (null without one).
+  [[nodiscard]] const Drafter* drafter() const;
   [[nodiscard]] bool DraftReady(const Session& s) const;
   int Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
               float* confidence = nullptr, const Drafter::More& more = {},
@@ -370,7 +417,8 @@ private:
     mem::StateDeclaration state{Session::kKvMarginRows};
     std::array<mem::StateBufferId, 48> k{}, v{}, conv{};
     mem::StateBufferId table{};
-    std::array<mem::StateBufferId, 3> dk{}, dv{};  // with a drafter
+    std::array<mem::StateBufferId, Drafter::kMaxLayers> dk{},
+        dv{};  // with a drafter
     mem::StateBufferId df{};
     mem::StateBufferId logits{};
   };
@@ -380,11 +428,15 @@ private:
   void CalibrateDecodePrefetch();
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  // Owns the count of sessions with an installed selection.
+  std::shared_ptr<const ext::TextLoraSelection> active_leases_ =
+      std::make_shared<const ext::TextLoraSelection>();
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
+  std::uint32_t ring_window_ = 1024;
   Tap tap_;
   std::mutex mutex_;
 };

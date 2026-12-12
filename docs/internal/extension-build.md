@@ -24,6 +24,10 @@ duplicates, unsupported platforms, omitted dependencies and empty entries are
 configuration errors. Built extensions are ordered dependency-first over
 lexically sorted names; excluded ones are reported lexically.
 
+With `BUILD_TESTING=ON`, a model's tests, and shared tests that use its code,
+are registered only when its extension is selected; `check-pr` builds and runs
+the tests that exist. Any selection, including an empty one, configures.
+
 Every discovered manifest gets structural and safety checks: names, entry and
 target uniqueness, option-type agreement, and no U+0000 anywhere (CMake strings
 can't hold NUL). Only selected manifests get API-compatibility and dependency
@@ -42,9 +46,11 @@ collide.
 Validation is pure CMake; the full JSON schema in `schemas/` runs as a separate
 hosted check.
 
-- `api_version` is a floor, `>= 0.MINOR.REVISION`. The minor must equal the
-  host's and the revision may not exceed it. The host revision comes from
-  `include/gufo/ext/api-series.json` plus the number of change records.
+- `api_version` is a floor, `>= 0.MINOR.REVISION`, optionally followed by an
+  exclusive upper bound, `, < 0.MINOR.REVISION`, in the same series and above
+  the floor. The minor must equal the host's, the revision may not exceed it,
+  and it must be below the bound when one is given. The host revision comes
+  from `include/gufo/ext/api-series.json` plus the number of change records.
 - An extension has an `entry` and an unconditional `registration_target`. Each
   provider has its own `target` and `entry`; a provider whose target is disabled
   registers metadata with `available=false` and a reason, so a CPU build can
@@ -133,6 +139,15 @@ November 2026 this adds 3 dynamic symbols and about 31 KB to the Linux release
 executable (5.6 KB of `.text`, 24.6 KB of `.hip_fatbin`); the rest was linked
 already. Windows refuses both kinds of link in module mode, since `gufo.exe`
 doesn't export that code yet.
+
+The SDK stages the public headers under `include/gufo/ext/` and the private
+headers they reach (the non-`include/` entries of `SURFACE`) under
+`include/gufo/ext/internal/`, mirroring their source paths. It rewrites every
+staged `#include "src/..."` to that location, so internal paths can move
+between releases without breaking modules. `public-include/` keeps one stub
+per private header at its source path, which fails with the public header to
+include instead. Because the staged copies are rewritten, the SDK carries the
+source digests in `surface-digests.txt` for the build identity.
 
 `gufo_extension_build_id()` hashes the public headers in `SURFACE`, the API
 version, compilers and their versions, ROCm, global flags, GPU architecture,

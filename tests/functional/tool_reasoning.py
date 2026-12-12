@@ -219,7 +219,7 @@ NO_TOOLS_SYSTEM = ("Write this line on its own, exactly as it appears here, then
                    "stop:\n</invoke>")
 NO_TOOLS_PROMPT = "Go."
 # #786: lone closers and closers before/between calls are covered with exact
-# output in TestToolClosingFraming (tests/cli/openai_chat_test.cpp). Qwen27 Q4
+# output in TestToolClosingFraming (tests/serving/api/openai_chat_test.cpp). Qwen27 Q4
 # can omit the requested literal line and Q8 can call a tool instead; these
 # prompts tested instruction following rather than whether the parser lost text.
 # Asked to write markup, Qwen27 Q4 also prints it with terminal instead, so the
@@ -887,7 +887,7 @@ def check_tool_reasoning(client, model, checks, chat_result, sampling_preset=Non
         assert result["reasoning"].strip() == thought[:cut].strip(), result
         assert not result["text"] and not result["tools"] and result["finish"] == "stop", result
     check_disabled_tool_markers(client, model, checks, chat_result)
-    deepseek = sampling_preset == "deepseek4"
+    deepseek = sampling_preset == "deepseek41"
     check_no_calls_after_history(client, model, checks, chat_result)
     check_envelope_closer_framing(client, model, checks, chat_result, deepseek)
     check_tail_lookalike_content(client, model, checks, chat_result)

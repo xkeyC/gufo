@@ -13,8 +13,6 @@ if(NOT GUFO_EXTENSION_FIXTURE)
       "-DBUILD_TESTING=ON"
       "-DGUFO_ENABLE_WARNINGS=${GUFO_ENABLE_WARNINGS}"
       "-DGUFO_ENABLE_SANITIZERS=${GUFO_ENABLE_SANITIZERS}"
-      "-DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
-      "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}"
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target
       extension_runtime_test extension_role_test
       ext_runtime_neutral_contracts_test ext_text_hidden_states_contract_test
@@ -58,7 +56,8 @@ if(NOT GUFO_EXTENSION_FIXTURE)
   if(TARGET gufo_qwen38_flash_next_hip)
     # One translation unit per public header, so each compiles on its own.
     set(flash_next_header_tus)
-    foreach(header config model ngram primitives runner stages weight_source weights)
+    foreach(header config model ngram primitives runner stages traits weight_source
+        weights)
       set(tu "${CMAKE_CURRENT_BINARY_DIR}/qwen_flash_next_public_${header}.cpp")
       file(CONFIGURE OUTPUT "${tu}" CONTENT
         "#include <gufo/ext/families/qwen/models/flash_next/${header}.hpp>\n")
@@ -147,10 +146,8 @@ gufo_extension_target(NAME beta_registration SOURCES fixture/beta.cpp
 # base, host budget or device probe that still needed serving would fail here.
 add_executable(ext_runtime_neutral_contracts_test
   ext_runtime_neutral_contracts_test.cpp)
-# The public-header coverage also includes crypto.hpp, whose SHA-256 contract
-# exposes OpenSSL types. Keep that dependency explicit in the isolated fixture.
 target_link_libraries(ext_runtime_neutral_contracts_test PRIVATE
-  gufo_ext_runtime OpenSSL::Crypto)
+  gufo_ext_runtime)
 add_test(NAME ext_runtime_neutral_contracts_test
   COMMAND ext_runtime_neutral_contracts_test)
 set_tests_properties(ext_runtime_neutral_contracts_test PROPERTIES

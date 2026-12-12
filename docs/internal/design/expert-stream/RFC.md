@@ -5,7 +5,7 @@ Status: experimental extension API, discussed in #1286. November 2026.
 This document describes the expert store, an experimental extension API that
 runs mixture-of-experts models whose routed experts do not fit in memory, and
 explains the decisions behind its shape. Each call is documented in the
-header, [`store.hpp`](../../../../src/core/hip/expert_stream/store.hpp)
+header, [`store.hpp`](../../../../src/runtime/hip/expert_stream/store.hpp)
 (included as `<gufo/ext/experimental/expert_stream.hpp>`); the trace format
 is in [`tools/expert_stream/`](../../../../tools/expert_stream/README.md).
 
@@ -64,7 +64,8 @@ Non-goals:
 
 - A stable API. The header is experimental and may change with its users.
 - Shared MoE kernels. Each extension adapts its own kernels to the tables.
-- Streaming for core models. None is planned (#1286).
+- Streaming for other core models. DeepSeek V4.1 Flash, now in-tree, is the
+  store's only user; no other core model plans to stream (#1286).
 - Lending cache memory to Gufo's page pool (see [Decisions](#decisions-1286)).
 
 ## Glossary
@@ -420,14 +421,15 @@ pressure.
   would commit its pages at `Fit`. Release to other processes stays
   idle-only. Not part of this change.
 - **Option names** stay in the extensions.
-- **Core models.** None is planned to stream, so prefetch keeps its
+- **Core models.** Only DeepSeek V4.1 Flash streams, so prefetch keeps its
   one-layer window.
 
 ## Open questions
 
 - **Who writes the tails file.** The format belongs to Gufo, but its only
-  writer is the DeepSeek extension's packer, which reads that model's GGUF
-  shards. A model-neutral writer in `tools/expert_stream/` needs only the
+  writer is DeepSeek V4.1 Flash's packer
+  (`tools/models/deepseek41flash/pack_expert_tails.py`), which reads that
+  model's GGUF shards. A model-neutral writer in `tools/expert_stream/` needs only the
   layout (each piece's file, offset and size); should Gufo ship one?
 - **Refitting at runtime.** `Fit` runs once at startup. Should a change to the
   prompt-cache budget at runtime refit the expert cache?

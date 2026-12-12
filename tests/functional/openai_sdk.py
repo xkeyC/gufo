@@ -386,7 +386,7 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
         # A default server must use the model's recommended thinking mode,
         # including the same effort instructions as an explicit request.
         thinking = server_thinking != "off"
-        effort = ("high" if preset == "deepseek4" else "xhigh") if thinking else "none"
+        effort = ("high" if preset == "deepseek41" else "xhigh") if thinking else "none"
         request = {
             "model": model, "seed": 73, "max_completion_tokens": 8,
             "messages": [{"role": "user", "content": "What is two plus two?"}],
@@ -402,7 +402,7 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
         assert bool(default["reasoning"]) == thinking, default
         assert signature(default) == signature(explicit), (default, explicit)
         record("default_thinking_effort", default)
-        if preset == "deepseek4" and thinking:
+        if preset == "deepseek41" and thinking:
             xhigh = chat_result(client, {**request, "reasoning_effort": "xhigh"})
             assert signature(xhigh) == signature(explicit), (xhigh, explicit)
             record("deepseek_xhigh_maps_high", xhigh)
@@ -411,7 +411,7 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
         qwen_off = preset == "qwen38" and not thinking
         expected = {
             "temperature": .7 if qwen_off else 1.,
-            "top_p": .8 if qwen_off else .95,
+            "top_p": 1. if preset == "deepseek41" else (.8 if qwen_off else .95),
             "presence_penalty": 1.5 if qwen_off else 0.,
             "frequency_penalty": 0.,
             "seed": 73,
@@ -1168,7 +1168,9 @@ def check_long_context(client, model, checks, context, vision=False, server_log=
             raise AssertionError("long thinking stream never reached cancellation point")
     checks["long_thinking_cancel"] = {"reasoning_deltas": count}
     # Discard the interrupted assistant, as Pi does, then continue immediately.
-    continued = {**thinking, "max_completion_tokens": 192,
+    # The model may deliberate at length over repeating a "secret" (up to ~440
+    # tokens over 40 seeded runs); this step checks the cache after a cancel.
+    continued = {**thinking, "max_completion_tokens": 768,
                  "messages": [*messages, {"role": "user", "content":
                  "Return only the secret keyword as JSON; do not explain the arithmetic."}]}
     resumed = chat("long_cancel_resume", continued, True)
@@ -1523,6 +1525,18 @@ def check_structured_outputs(client, model, checks, vision=False):
                                      "usage": response.usage.to_dict()})
 
 
+def call_limits(complete_tokens, limits):
+    """Token limits that stop inside the model's own call.
+
+    A compact call dialect can finish within a fixed limit (#1545), so each
+    limit stays two tokens below the complete call: neither the closing token
+    nor a counted end-of-turn token can fit.
+    """
+    cap = complete_tokens - 2
+    assert cap >= 1, complete_tokens
+    return sorted({min(limit, cap) for limit in limits})
+
+
 def check_strict_tools(client, model, checks):
     """Strict arguments work without imposing a JSON response on ordinary text."""
     from concurrent.futures import ThreadPoolExecutor
@@ -1572,7 +1586,7 @@ def check_strict_tools(client, model, checks):
     assert all(result["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
                for result in concurrent), concurrent
     record("strict_tool_concurrent_replay", concurrent)
-    for limit in (2, 12):
+    for limit in call_limits(baseline["usage"]["completion_tokens"], (2, 12)):
         partial = chat_result(client, {**sampled, "max_completion_tokens": limit}, True)
         assert partial["finish"] == "length" and not partial["tools"], partial
         # Native DeepSeek calls may begin with ordinary whitespace. No partial
@@ -1657,6 +1671,7 @@ def check_native_tools(client, model, checks, vision=False):
         assert json.loads(calls[0].arguments) == {"value": value}, response
         return calls[0].name, calls[0].arguments
 
+    complete_tokens = None
     for sampled in (False, True):
         request = base if not sampled else {
             **base, "temperature": .7, "top_p": .8, "extra_body": {
@@ -1665,6 +1680,7 @@ def check_native_tools(client, model, checks, vision=False):
                 "repeat_penalty": 1.1}}
         first = client.responses.create(**request)
         expected = signature(first)
+        complete_tokens = complete_tokens or first.usage.output_tokens
         with client.responses.stream(**request) as stream:
             events = list(stream)
             replay = stream.get_final_response()
@@ -1688,7 +1704,7 @@ def check_native_tools(client, model, checks, vision=False):
     signature(followup)
     assert followup.usage.input_tokens_details.cached_tokens > 0, followup
     record("responses_tool_history_cache", followup.to_dict())
-    for limit in (1, 12):
+    for limit in call_limits(complete_tokens, (1, 12)):
         with client.responses.create(
                 **{**base, "max_output_tokens": limit}, stream=True) as stream:
             events = list(stream)
@@ -1909,7 +1925,7 @@ def check_tool_edges(client, model, checks, sampling_preset=None):
                            for call in result["tools"])
             assert paths == ["a.txt", "b.txt"], result
             assert "DSML" not in result["text"] and "<tool_call>" not in result["text"], result
-            if sampling_preset == "deepseek4" and "tool" in order:
+            if sampling_preset == "deepseek41" and "tool" in order:
                 assert "text" not in order[order.index("tool"):], result
 
     # The newline a model writes between parallel calls is layout, not a reply.
@@ -2097,6 +2113,7 @@ def check_auto_tools(client, model, checks, vision=False):
                    for call in calls), result
         return result["text"], result["reasoning"], calls
 
+    complete_tokens = None
     for sampled in (False, True):
         request = {**common, "temperature": .7 if sampled else 0}
         if sampled:
@@ -2108,6 +2125,7 @@ def check_auto_tools(client, model, checks, vision=False):
         replay = chat_result(client, request, True)
         assert signature(first) == signature(replay), (first, replay)
         assert replay["usage"]["cached_tokens"] > 0, replay
+        complete_tokens = complete_tokens or first["usage"]["completion_tokens"]
         record(f"auto_chat_sampled{sampled}_cache_replay", replay)
     prose = {**common, "messages": [{"role": "user", "content":
              "Do not call any tools. Reply with the single word Hello."}]}
@@ -2125,7 +2143,7 @@ def check_auto_tools(client, model, checks, vision=False):
         "extra_body": {"presence_penalty": 0}}, True)
     signature(thought)
     record("auto_chat_thinking_high", thought)
-    for limit in (2, 12):
+    for limit in call_limits(complete_tokens, (2, 12)):
         result = chat_result(client, {**common, "max_completion_tokens": limit}, True)
         assert result["finish"] == "length" and not result["tools"], result
         record(f"auto_chat_limit{limit}", result)
@@ -2171,11 +2189,16 @@ def check_auto_tools(client, model, checks, vision=False):
         record("auto_" + name, result.to_dict())
 
     def independent(index):
+        # Four concurrent slots, each with its own schema. The prompt is the
+        # suite's own (no explanation): without it Qwen4-35B-A3B UD-Q8_K_XL's
+        # F32 reference answers in prose first (#1679), which is not what
+        # this case tests.
         name = f"record_{index}"
         request = {**common, "seed": 70 + index,
                    "tools": [{"type": "function", "function": {**function, "name": name}}],
                    "messages": [{"role": "user", "content":
-                                 f"Call {name} exactly once with value alpha. Omit optional."}]}
+                                 f"Call {name} exactly once with value alpha. Omit optional. "
+                                 "No explanation."}]}
         result = chat_result(client, request, True)
         assert result["tools"] and all(
             call["function"]["name"] == name
@@ -2862,8 +2885,16 @@ def check_server_metrics(client, model, checks, width, context, speculative, ser
     accepted = final[ACCEPTED] - initial[ACCEPTED]
     assert 0 <= accepted <= proposed, final
     rounds = final[DRAFT_ROUNDS] - initial[DRAFT_ROUNDS]
-    assert rounds > 0 if speculative != "off" else rounds == 0, final
-    assert proposed > 0 if speculative != "off" else proposed == 0, final
+    if speculative != "off":
+        assert rounds > 0 and proposed > 0, final
+    else:
+        # Without a drafter, only a constrained request's forced tokens are
+        # verified as drafts (#1774); the unconstrained requests before the
+        # live section and the replay after it draft none.
+        assert before[DRAFT_ROUNDS] == initial[DRAFT_ROUNDS], (initial, before)
+        assert before[DRAFTS] == initial[DRAFTS], (initial, before)
+        assert final[DRAFT_ROUNDS] == after[DRAFT_ROUNDS], (after, final)
+        assert final[DRAFTS] == after[DRAFTS], (after, final)
 
 
 
@@ -2880,7 +2911,7 @@ def main():
     parser.add_argument("--suite", choices=("all", *SDK_SUITES), default="all")
     parser.add_argument("--vision", action="store_true",
                         help="Add image checks; the server needs its matching --mmproj")
-    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek4", "provider"),
+    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek41", "provider"),
                         help="Expected text defaults; required for all/sampling-defaults. "
                              "provider reads the served model's own from /props")
     parser.add_argument("--sampling-overrides", type=json.loads, default={},
@@ -2988,7 +3019,7 @@ def main():
                 client, args.model, checks, chat_result, args.server_log),
             "tool-streaming": lambda: check_tool_streaming(client, args.model, checks, chat_result),
             "reasoning-budget": lambda: check_reasoning_budget(
-                client, args.model, checks, chat_result),
+                client, args.model, checks, chat_result, args.sampling_preset),
             "tool-agent": lambda: check_tool_agent(
                 client, args.model, checks, chat_result, args.vision, image_content),
             "tool-agent-loop": lambda: check_tool_agent_loop(client, args.model, checks, chat_result),

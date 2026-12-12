@@ -127,7 +127,10 @@ context, or one whose runner declares it independent of the tokenization, as
 Inkling 2 does for prompts without images. An unchanged retry of such a
 prompt is rewritten to the same tokens when a checkpoint retains them, so an
 identical request samples identical output. A prompt whose own tokens already
-begin a frontier is never rewritten.
+begin a frontier is never rewritten. Only frontiers that ran the prompt's text
+adapter selection count, live, retained or on disk: another selection's
+frontier neither rewrites the prompt nor keeps its tokens.
+An adapted prompt with image positions is never rewritten: its selection's input identity covers the whole prompt, so only a context independent of the tokenization can follow a rewrite.
 
 A **snapshot** is an immutable retained checkpoint. Reusing one means restoring
 it into a session, which costs a copy.
@@ -281,7 +284,9 @@ matching input identities, not a client-supplied conversation ID.
 
 When space is needed, RAM retention prefers removing:
 
-1. A full-prompt retry copy with a stable fallback still retained.
+1. A full-prompt retry copy with a stable fallback still retained, unless a
+   request restored that exact prompt, from RAM or disk, within the last
+   RAM-budget turnover.
 2. An intermediate copy with a related stable continuation retained.
 3. An older stable boundary covered by a newer one. A checkpoint that two
    retained conversations extend and then diverge after is the prefix they
@@ -291,9 +296,16 @@ When space is needed, RAM retention prefers removing:
 Under byte pressure, a short checkpoint whose fixed state costs more than
 eight times its rows is cheap to prefill again and leaves before idle deep
 conversations, but only once a sixteenth of the RAM budget was admitted after
-its conversation's last use. Until then it competes by recency, so the next
-unrelated request evicts a stale conversation instead of the newest one, and
-that conversation's follow-up still reuses its checkpoint.
+its conversation's last use. Until then it competes by recency with other
+short checkpoints and with deep conversations that no turn has continued from
+the cache, so the next unrelated request evicts a stale conversation instead
+of the newest one, and that conversation's follow-up still reuses its
+checkpoint. A deep conversation that a turn has continued from the cache
+always outlives it: it keeps at least the recency of the newest such short
+checkpoint, because its next turn would otherwise prefill its whole history
+again. Several such conversations still leave least recently used first. A
+restore alone does not count, such as of a shared system prompt that another
+conversation starts from.
 
 Under entry pressure, an edited branch can first replace its incompatible
 tail, preserving earlier shared checkpoints. Optional history/retry copies
@@ -385,6 +397,26 @@ window size (format version 3, written only when a window component is
 present; version 2 manifests remain readable). Retention counts the window as
 a fixed cost per checkpoint, like private state, and frees a chunk once no
 checkpoint's window reaches it.
+
+A request with a text adapter selection caches under its own compatibility
+digest: the first half of the model's, then half a hash of the model's digest
+and the selection. Its compatibility identity is the model's followed by that
+digest, so either one names the other and recovery needs no selection. Its
+live frontiers, checkpoints and disk records keep their own index tree and
+catalog trie, apart from stock and from other selections, while RAM, disk and
+sessions stay shared. Recovery indexes a selection's disk checkpoints at
+startup, as it does the model's. A selection's tree is registered while it
+holds records or a session or lease holds the selection; an empty one that
+nothing holds is forgotten when another registers. A queued write holds
+nothing: its publication registers its selection again if needed. A queued
+write counts as a request's own (its pending publication, its own write while
+it waits for a slot, a capture's spacing prior) only if its manifest digest
+equals the request's, checked before its inputs or tokens. A cold acquire
+values another selection's queued write on its slot like another
+conversation's write that shares no prefix with the prompt, against that
+write's own tree. A request waits only for a prefix-sharing leader of its own
+selection. Stock charges nothing for selections; its sessions and leases each
+hold one null selection pointer.
 
 Reset leaves append-only rows intact; the first write that would overwrite
 them preserves pending checkpoints. Session destruction preserves remaining
@@ -485,7 +517,7 @@ host RAM, respecting container/cgroup limits. Inactive page cache, such as
 recently read model files, counts as available because the kernel reclaims it
 before failing an allocation. Dirty and writeback pages do not. 27B also clamps this to HIP's free
 device memory. CPU and GPU allocations compete for the same physical RAM on
-Strix Halo, so HIP's free-memory estimate alone is not enough.
+a unified-memory APU, so HIP's free-memory estimate alone is not enough.
 For example, 44 GiB available at load gives a 22 GiB automatic RAM cache and
 allows an explicit limit of up to 40 GiB, even when HIP reports more free
 memory.
@@ -494,14 +526,16 @@ other GPU servers share the machine, such as an image or speech server, set an
 explicit `--cache-ram-bytes` that leaves room for their peak use; starting
 them first only accounts for what they hold at that moment.
 The RAM cache budget includes the cache's own metadata, including disk-tier
-metadata: the in-RAM manifests, catalog records, dependency maps and token
-tries of every disk checkpoint, including checkpoints recovered at startup.
+metadata: the in-RAM manifests, catalog records, dependency maps, token
+tries and the store's per-file claim rows of every disk checkpoint,
+including checkpoints recovered at startup.
 The **disk metadata allowance** bounds that disk share at
 `max(budget / 32, 16 MiB)`, so a 1 GiB budget allows 32 MiB and a 16 GiB
 budget 512 MiB.
 Disk checkpoint tokens live only in **token tries**, compressed prefix trees
 that store a shared prefix once: the catalog keeps one per compatibility
-digest, and the prefix index keeps one for the loaded model. The serving
+digest, and the prefix index keeps one for the loaded model and one for each
+registered adapter selection. The serving
 store's manifests hold no tokens (`DiskTokenStorage::kSeparate`): recovery
 hands each manifest's tokens to the catalog's trie as it decodes it, and a
 new publication's store copy is released once it is tracked and indexed. A
@@ -896,11 +930,20 @@ newer generated frontiers of the same lineage, leaving two recent turn ends
 for edits. Forks and learned boundaries are exempt. Other conversations whose
 checkpoint or descendant was restored within one disk budget of newly admitted
 unique payload bytes outlive unreused conversations. This protection expires
-at a byte turnover and survives a clean restart. Within each tier, entries use
+at a byte turnover and survives a clean restart. A checkpoint published after
+its nearest tracked prefix was restored continues that conversation, so it
+takes the prefix's restore as its own reuse, expiring with it (#1599).
+Otherwise a disk-only conversation's newest checkpoint, unread until the next
+turn, would leave before the covered restore point, and that turn would fall
+back to it. A prefix that another conversation's checkpoints extend lends
+nothing (generated frontiers off the path are dropped turns, not other
+conversations): otherwise every request restoring a shared system prompt
+would rank with resumed conversations. The lent reuse is not a read: admission still keeps an unread
+ancestor of the incoming write. Within each tier, entries use
 the newest descendant's access recency, and also the admission of any prefix
 no other branch shares, so a prefix published after its leaf (spacing and
 write order decide that) ranks with the leaf instead of outliving it. A
-restored prefix lends nothing: the client that resumed there did not match
+restored prefix lends no recency: the client that resumed there did not match
 the leaf. Within one recency, covered entries leave first, then leaves and
 forks; ties prefer the retirement that frees more unique payload bytes. Shared
 chunks are excluded from that estimate. A busy store refuses eviction
@@ -940,14 +983,21 @@ or a duplicate checkpoint ID is rejected, regardless of enumeration order.
 Allocation failure aborts recovery and releases its charges and directory lock;
 it is not treated as evidence of corrupt data.
 
-`DiskStartupStats` separates decoded `dependency_references`,
-`distinct_dependency_files` and actual `dependency_stats`. These counters
-exclude the directory scans, which still inspect every managed file to account
-for referenced, temporary and orphaned bytes. Reusing dependency observations
-reduces repeated work; it does not remove the distinct-file filesystem metadata
-working set or establish a reduction in system memory use. Observations expire
-at the end of recovery. Restore still checks the opened file, identity and
-payload checksum before making state executable.
+`DiskStartupStats` separates decoded `dependency_references` from
+`distinct_dependency_files`; `dependency_stats` counts the observations taken,
+one per distinct file. Opening the store lists each managed directory once.
+That listing accounts for referenced, temporary and orphaned bytes, supplies
+every dependency's observation (there is no separate stat per dependency) and
+names the orphans. Observations expire at the end of recovery. Restore still
+checks the opened file, identity and payload checksum before making state
+executable.
+
+The first `ReclaimOrphans()` after opening removes the orphans that listing
+named, so a restart inspects each cached file once and holds the store lock
+only for the removals. The store falls back to a sweep that lists every
+directory again when the listing is no longer the whole answer: a publication
+or retirement ran first, recovery rejected a manifest for its references, or
+more than 65,536 orphans were found. Every later sweep lists the cache.
 
 ## What invalidates reuse
 
@@ -983,6 +1033,24 @@ does not stop a later request without the flag from persisting the same
 prefix. `null` keeps the default, `true`. Responses echo the applied value as
 a top-level `cache_persist`; see [the server guide](../server.md).
 
+`cache_capture: false` on the same endpoints makes a request read-only with
+respect to the cache: it still restores matching RAM or disk checkpoints from its adapter selection when
+`cache_prompt` is `true`, but captures no prompt, grid, shared-prefix or
+frontier checkpoints in RAM or on disk, does not split prefill passes for
+intermediate checkpoints, and releases its session state on completion or
+cancellation without indexing a live frontier. Continuing another session's
+idle live frontier in place would discard it on release, so the request takes
+another slot and recomputes whatever no RAM or disk checkpoint covers. With
+shared session state it first reclaims, while that frontier stays pinned, only
+state no disk write reads: it never waits for or drops a write to fit beside
+it, though a race with another admission can leave that reclaim short after it
+freed idle frontiers. It still takes a slot, so it can evict the coldest idle
+frontier like any other request; when that is the frontier it matched, or that
+state cannot make room, it continues that frontier in place instead of
+recomputing it. It can still wait behind a capturing peer's shared-prefix
+checkpoint, which that peer captures, and restoring a checkpoint refreshes its
+recency. Decoded images are cached as usual. `null` keeps the default, `true`.
+
 ## Observing it
 
 | Log line | Meaning |
@@ -991,7 +1059,7 @@ a top-level `cache_persist`; see [the server guide](../server.md).
 | `schema=component-cache-v1 event=backing_grown` | Flash-Next: a capture committed another segment of cache pages (about 1 GiB); reports `committed_bytes`, `segments` and the capture's `acquire_ms` |
 | `schema=component-cache-v1 event=ram_cache_refused` | Warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `budget_bytes` when the slots could not allocate under the budget, and the host sample before they allocated: `host_available_bytes` (MemAvailable), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes` |
 | `schema=component-cache-v1 event=host_pressure_release` | Warning: the idle scheduler found MemAvailable below the host reserve (another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
-| `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B, Flash-Next and DeepSeek V4: an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
+| `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B and Flash-Next: an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `schema=component-cache-v1 event=backing_limited reason=host_reserve` | Flash-Next: the cache stopped growing below its budget because the host would keep less than 4 GiB available |
 | `schema=component-cache-v1 event=backing_limited reason=device_heap_reserve` | Flash-Next: the cache stopped growing because registering a segment's pages took the device heap below its 4 GiB dispatch reserve, which would push session and scratch allocations onto managed memory. Hosts that do not charge registered pages to the heap log it only when other allocations shrink the heap during the registration |
 | `schema=component-cache-v1 event=option_ignored option=--cache-disk-staging-bytes` | Flash-Next: the staging option is ignored; disk transfers use the internal buffer |
@@ -1019,8 +1087,8 @@ a top-level `cache_persist`; see [the server guide](../server.md).
 | `schema=component-cache-v1 event=persistence_refused reason=allocation` | The disk write's job metadata could not be allocated, for example because metadata filled the byte budget; the reply completes without that checkpoint |
 | `schema=component-cache-v1 event=live_frontier_refused reason=allocation` | The live frontier's index record could not be allocated even after reclaiming; the reply completes and the next turn restores from a retained checkpoint, if any, or prefills |
 | `schema=component-cache-v1 event=ram_budget_below_context` | Warning at startup: an explicit `--cache-ram-bytes` cannot hold a checkpoint of the whole context, so deeper checkpoints are captured for disk only (see [Component-cache budgets](#component-cache-budgets)). Reports `budget_bytes`, `covered_tokens` (the deepest checkpoint the budget holds), `context_tokens`, `bytes_per_token` (append rows) and `needed_bytes` for the whole context, private states and windows included. `covered_tokens` is an upper bound: it ignores metadata the ledger already charges and assumes one conversation |
-| `schema=component-cache-v1 event=retention` | A RAM checkpoint record changed. `action`: 0 admitted, 1 refused, 2 removed, 3 touched; `reason`: 0 captured, 1 byte capacity, 2 record capacity, 3 exact replacement, 4 edited tail, 5 capture failure, 6 cancelled, 7 invalid, 8 explicit, 9 shutdown (`src/cache/retention.hpp`); with `tokens`, `purpose`, `rank`, `unique_bytes_freed` and `ledger_bytes` |
-| `schema=component-cache-v1 event=capture_refused` | A checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged). `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see above), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
+| `schema=component-cache-v1 event=retention` | A RAM checkpoint record changed. `action`: 0 admitted, 1 refused, 2 removed, 3 touched; `reason`: 0 captured, 1 byte capacity, 2 record capacity, 3 exact replacement, 4 edited tail, 5 capture failure, 6 cancelled, 7 invalid, 8 explicit, 9 shutdown (`src/runtime/cache/retention.hpp`); with `tokens`, `purpose`, `rank`, `unique_bytes_freed` and `ledger_bytes` |
+| `schema=component-cache-v1 event=capture_refused` | A checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged); where the provider commits its backing as captures need it (HIP), also `backing_committed_bytes` (backing committed so far) and `backing_limited` (the reserve that stops it growing now: `host_reserve`, `own_share`, `device_heap_reserve`, or `none`). `byte_capacity` with `ledger_ram_bytes` far below `budget_bytes` and a `backing_limited` reserve means the host, not the budget, ran out: the budget is measured once at startup, while the backing grows only while the host keeps its reserve (`event=backing_limited`). `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see above), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
 | `event=frontier_capture_refused` | The exact frontier after a reply was not captured. `reason=headroom`: the capture would have left no foreground headroom; otherwise the `reason` and `site` of its `capture_refused`, or the error |
 | `schema=component-cache-v1 event=snapshot_skipped` | A request did not keep a checkpoint at `tokens`. `reason`: 0 byte capacity, 1 capture failure (including a refused capture), 2 reservation mismatch; `bytes` is the capture's payload |
 
@@ -1084,7 +1152,7 @@ Reading them:
   identical prompts, shared-system fan-out with short and long tasks, short or
   no shared prefixes, a retained conversation beside a newcomer and a
   cancelled leader at once, checking waits, prefill work and uncached answers.
-  `tests/cli/text_generation_scheduler_test.cpp` covers the same cases, plus
+  `tests/serving/text/text_generation_scheduler_test.cpp` covers the same cases, plus
   runners without snapshots, without loading a model.
-- `tests/cli/component_text_cache_test.cpp` and `tests/cache/` cover
+- `tests/serving/text/component_text_cache_test.cpp` and `tests/runtime/cache/` cover
   retention, admission, eviction and persistence without loading a model.

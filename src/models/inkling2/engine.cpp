@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
+#include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/platform/prefault.hpp>
@@ -19,12 +21,20 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
+constexpr std::size_t AttentionSite(std::size_t block) {
+  return block * 2;
+}
+constexpr std::size_t ExpertSite(std::size_t block) {
+  return block * 2 + 1;
+}
+constexpr std::uint32_t kEmbeddingSite = 2 * Inkling2Config::kPhysLayers;
 
 namespace kk = hip;
 namespace fs = fast;
@@ -155,6 +165,7 @@ struct In {
 }  // namespace
 
 struct Engine::Impl {
+  ::gufo::hip::DeviceLoraModel lora_model;
   Engine* eng = nullptr;
   const Inkling2Config* cfg = nullptr;
   const Inkling2Weights* w = nullptr;
@@ -197,12 +208,27 @@ struct Engine::Impl {
     pf_open = false;
   }
   hipEvent_t ev_msg[2] = {};
-  // DSpark drafter (Engine::AttachDrafter) and the target features it reads:
+  // DFlash2 drafter (Engine::AttachDrafter) and the target features it reads:
   // the inputs of visit slots 5, 29 and 47 and the final normed output, [row]
-  // [4][2304] (decode steps: d_feat; prefill ubatches: p_feat).
+  // [4][2304] (decode steps: d_feat, F32; prefill ubatches: p_feat16, F16, the
+  // dense injection GEMMs' input).
   std::unique_ptr<Drafter> dsp;
   float* d_feat = nullptr;
-  float* p_feat = nullptr;
+  // First row of the prefill ubatch the drafter reads (Engine::Forward): its
+  // features are captured and injected from there (T: none). p_feat16 row 0
+  // is that row.
+  int draft_from = 0;
+  // The ubatch rows the drafter takes, [a, b) ascending (Engine::Forward;
+  // within [draft_from, T)).
+  std::vector<std::pair<int, int>> draft_ranges;
+  _Float16* p_feat16 = nullptr;  // [ubatch][4][2304]
+  void* p_feat_spill = nullptr;  // the features around a yield (allocated then)
+  /// Captures feature f of rows [0, rows) of `src` into the prefill features.
+  void CaptureFeatureP(hipStream_t st, const float* src, int rows, int f) {
+    fs::CvtF16Rows(st, src, rows, kEmbd,
+                   p_feat16 + static_cast<std::size_t>(f) * kEmbd,
+                   static_cast<int>(Drafter::kFeatureFloats));
+  }
   static int FeatureIndex(int slot_idx) {
     return slot_idx == 5 ? 0 : slot_idx == 29 ? 1 : slot_idx == 47 ? 2 : -1;
   }
@@ -247,6 +273,12 @@ struct Engine::Impl {
   float *cur, *prelude, *bankout;
   float* blocks[6];
   float* bank[4];
+  // F16 copies of the finished blocks, the bank and the bank's end state: the
+  // mixes read them instead (half the bytes; the mixes' outputs are rounded
+  // to F16 for the GEMMs anyway). Swapped together with their F32 buffers.
+  void* blocks16[6];
+  void* bank16[4];
+  void* bankout16;
   float *mixed, *ctl[3], *in[3], *msgs, *msgs_next, *minv[2], *xinv, *gate64;
   float *Qb, *Kb, *Vb, *Rb, *Gb, *Sb, *Ob, *AOp, *AO, *h, *hn, *mixf, *rlog,
       *wts;
@@ -378,12 +410,10 @@ struct Engine::Impl {
   // attention and expert halves: a pass then stops as soon as one of this
   // width does.
   static constexpr int kMidVisitCancelTokens = 2048;
-  // From this ubatch size the loop controllers' apply also normalises the rows
-  // (fewer bytes moved); below it the separate kernels have more blocks
-  // (measured: pp64 -1%, pp256 equal, pp512 +0.7%).
-  static constexpr int kFusedCtlNormTokens = 512;
   static constexpr int kWideTileTokens =
       256;  // ubatches at least this long use 128-token GEMM tiles
+  // ... and from this length 256-token tiles (dense and routed experts)
+  static constexpr int kTile256Tokens = 512;
   // token strides (floats) of the decode buffers
   static constexpr int kSIn = 3 * kEmbd;   // d_in, d_mixed
   static constexpr int kSCtl = 4 * kEmbd;  // d_ctl, d_msgs
@@ -471,6 +501,14 @@ struct Engine::Impl {
       out[n++] = b;
     return out;
   }
+  /// Bytes of the drafter features captured in the running ubatch.
+  std::size_t FeatureBytes() const {
+    return dsp && draft_from < T
+               ? static_cast<std::size_t>(T - draft_from) *
+                     Drafter::kFeatureFloats * sizeof(_Float16)
+               : 0;
+  }
+  void* PrefillFeatures() const { return p_feat16; }
   void Spill() {
     EnsureSpill();
     float* live[13];
@@ -480,6 +518,17 @@ struct Engine::Impl {
       Check(hipMemcpyAsync(spill_buf[i], live[i], rows, hipMemcpyDeviceToDevice,
                            s),
             "spill");
+    // another session's prefill overwrites the drafter features
+    if (const std::size_t fb = FeatureBytes(); fb > 0) {
+      if (p_feat_spill == nullptr) {
+        const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+        p_feat_spill =
+            NewBuf(static_cast<std::size_t>(U) * Drafter::kFeatureFloats);
+      }
+      Check(hipMemcpyAsync(p_feat_spill, PrefillFeatures(), fb,
+                           hipMemcpyDeviceToDevice, s),
+            "spill");
+    }
   }
   void Unspill() {
     float* live[13];
@@ -489,6 +538,17 @@ struct Engine::Impl {
       Check(hipMemcpyAsync(live[i], spill_buf[i], rows, hipMemcpyDeviceToDevice,
                            s),
             "unspill");
+    if (const std::size_t fb = FeatureBytes(); fb > 0)
+      Check(hipMemcpyAsync(PrefillFeatures(), p_feat_spill, fb,
+                           hipMemcpyDeviceToDevice, s),
+            "unspill");
+    // The F16 copies the mixes read (other sessions used those buffers).
+    const std::size_t n = static_cast<std::size_t>(T) * kEmbd;
+    for (int i = 0; i < nblocks; ++i)
+      fs::CvtF16(s, blocks[i], blocks16[i], n);
+    for (int i = 0; i < 4; ++i)
+      fs::CvtF16(s, bank[i], bank16[i], n);
+    fs::CvtF16(s, bankout, bankout16, n);
   }
   /// Called after every visit unit; yields at the group boundaries. `mid`:
   /// transient activations are live (inside a ubatch), so they are spilled
@@ -507,7 +567,9 @@ struct Engine::Impl {
       return false;
     while (y->k < g && (y->k * y->total + g - 1) / g <= y->done)
       ++y->k;
-    const int saved_T = T, saved_pos0 = pos0, saved_nblocks = nblocks;
+    const int saved_T = T, saved_pos0 = pos0, saved_nblocks = nblocks,
+              saved_draft_from = draft_from;
+    auto saved_ranges = draft_ranges;
     auto* const saved_cps = ubatch_cps;
     ubatch_cps = nullptr;
     if (mid)
@@ -524,12 +586,16 @@ struct Engine::Impl {
     } catch (...) {
       y->lock->lock();
       ubatch_cps = saved_cps;
+      draft_from = saved_draft_from;
+      draft_ranges = std::move(saved_ranges);
       throw;
     }
     y->lock->lock();
     T = saved_T;
     pos0 = saved_pos0;
     nblocks = saved_nblocks;
+    draft_from = saved_draft_from;
+    draft_ranges = std::move(saved_ranges);
     ubatch_cps = saved_cps;
     run = y;
     if (mid) {
@@ -622,6 +688,11 @@ struct Engine::Impl {
       b = NewBuf(u * kEmbd);
     for (auto& b : bank)
       b = NewBuf(u * kEmbd);
+    for (auto& b : blocks16)
+      b = NewBuf(u * kEmbd / 2);
+    for (auto& b : bank16)
+      b = NewBuf(u * kEmbd / 2);
+    bankout16 = NewBuf(u * kEmbd / 2);
     mixed = NewBuf(u * 3 * kEmbd);
     for (auto& b : ctl)
       b = NewBuf(u * kEmbd);
@@ -674,9 +745,13 @@ struct Engine::Impl {
   static bool IsType(const TensorRef& t, int ty) {
     return static_cast<int>(t.type) == ty;
   }
+  // The sink and convolution projections are widened to F32 at load
+  // (PadRowsToF32): llama.cpp's converter writes them as Q8_0, Unsloth's GGUFs
+  // as BF16.
   static bool SmallType(const TensorRef& t) {
     const int ty = static_cast<int>(t.type);
-    return ty == kk::kTF32 || ty == kk::kTF16 || ty == kk::kTBF16;
+    return ty == kk::kTF32 || ty == kk::kTF16 || ty == kk::kTBF16 ||
+           ty == kk::kTQ8_0;
   }
 
   void InitDecode() {
@@ -914,24 +989,55 @@ struct Engine::Impl {
   /// Attention-residual mix of the ubatch's states with `nq` queries into out
   /// [T][nq][2304].
   void FMix(const kk::MixStates& st, const float* query, int nq, float* out,
-            float* inv_out = nullptr) {
-    kk::Mix(s, st, query, nq, kEmbd, T, out, cfg->rms_eps, inv_out);
+            float* inv_out = nullptr, bool f16 = false) {
+    kk::Mix(s, st, query, nq, kEmbd, T, out, cfg->rms_eps, inv_out,
+            f16 ? out : nullptr);
+  }
+
+  /// The loop controllers' inputs (the mixes of their visit and the messages)
+  /// are F16 rows: every core visit takes the fused F16 controllers (BF16
+  /// controller weights, the F16 projection and expert paths), the only
+  /// readers of those rows.
+  bool Msg16() const {
+    if (!ctl_half)
+      return false;
+    for (int ip = static_cast<int>(cfg->core_start);
+         ip < static_cast<int>(cfg->core_end); ++ip)
+      if (!lf[ip].proj || lf[ip].moe < 0)
+        return false;
+    return true;
+  }
+  /// Element `i` of F16 rows stored in a float buffer.
+  static const float* H16At(const float* p, std::size_t i) {
+    return reinterpret_cast<const float*>(reinterpret_cast<const _Float16*>(p) +
+                                          i);
   }
 
   kk::MixStates States(const float* last, int extra_blocks_from = 0) {
     kk::MixStates st{};
-    for (int i = extra_blocks_from; i < nblocks; ++i)
+    for (int i = extra_blocks_from; i < nblocks; ++i) {
+      st.h16[st.n] = blocks16[i];
       st.ptr[st.n++] = blocks[i];
+    }
     st.ptr[st.n++] = last;
     return st;
   }
 
   /// Sink and (global layers) dynamic conv-tap projections from the padded
   /// F32 copies.
+  /// `a16`: the inputs' F16 copies (q, k, v), read instead when given.
   void SkinnyProj(hipStream_t st, const LayerWeights& L, const LayerFast& F,
                   bool is_swa, const float* iq, const float* ik,
-                  const float* iv) {
+                  const float* iv, const void* const* a16 = nullptr) {
     (void)L;
+    if (a16) {
+      fs::Skinny16Prefill(st, a16[0], F.sink_f, 0, 24, Sb, 24, T);
+      if (!is_swa) {
+        fs::Skinny16Prefill(st, a16[1], F.kconv_f, 0, 32, dynK, 32, T);
+        fs::Skinny16Prefill(st, a16[2], F.vconv_f, 0, 32, dynV, 32, T);
+      }
+      return;
+    }
     fs::SkinnyPrefill(st, iq, kEmbd, F.sink_f, 24, Sb, 24, T);
     if (!is_swa) {
       fs::SkinnyPrefill(st, ik, kEmbd, F.kconv_f, 32, dynK, 32, T);
@@ -941,15 +1047,26 @@ struct Engine::Impl {
 
   // ---- one layer visit ----
   /// `side`: work for the side stream, enqueued beside the MoE gate/up GEMM.
+  /// `need_from`: the first row whose output is read (0: all). From the K/V
+  /// write on, rows before `need_from` less 6 are skipped (two causal 4-tap
+  /// convolutions follow the attention); the last 3 rows, which the
+  /// convolution histories keep, always run. Every kernel is per row, so the
+  /// rows that run are bit-identical.
+  template<bool Adapted>
   void Layer(Session& ss, int ip, int slot_idx,
              const float* msg /*[T][4][2304] or null*/,
-             const std::function<void()>& side = {}) {
+             const std::function<void()>& side = {}, int need_from = 0) {
     const LayerWeights& L = w->layers[ip];
     const LayerFast& F = lf[ip];
     const bool is_swa = !L.is_global;
+    const bool m16 = msg && Msg16();  // F16 controller inputs
+    // Every reader of the normalised attention inputs takes their F16 copies
+    // (the projections and the padded skinny products): no F32 rows.
+    const bool f16_only = F.proj && F.tiny_pad;
     Session::Slot& slot = ss.slots_[slot_idx];
-    if (dsp && FeatureIndex(slot_idx) >= 0)
-      CaptureFeature(s, cur, T, FeatureIndex(slot_idx), p_feat);
+    if (dsp && draft_from < T && FeatureIndex(slot_idx) >= 0)
+      CaptureFeatureP(s, cur + static_cast<std::size_t>(draft_from) * kEmbd,
+                      T - draft_from, FeatureIndex(slot_idx));
     // The producers of the projection inputs also write their F16 copies.
     void* const in16[3] = {p_iq16, p_ik16, p_iv16};
     bool have16 = false;
@@ -963,13 +1080,15 @@ struct Engine::Impl {
       if (!msg) {
         fs::MixJob mj{};
         kk::MixStates st = States(cur);
-        for (int i = 0; i < st.n; ++i)
+        for (int i = 0; i < st.n; ++i) {
+          mj.sh[mj.n] = st.h16[i];
           mj.st[mj.n++] = st.ptr[i];
+        }
         mj.query = DF(L.attn_res_query);
         mj.nq = nq;
         mj.ntok = T;
         for (int j = 0; j < nq; ++j) {
-          mj.outq[j] = in[j];
+          mj.outq[j] = f16_only ? nullptr : in[j];
           mj.outh[j] = F.proj ? in16[j] : nullptr;
           mj.nw[j] = is_swa ? DF(L.attn_norm)
                             : DF(j == 0   ? L.attn_q_inp_norm
@@ -982,10 +1101,12 @@ struct Engine::Impl {
       } else {
         // The controllers that follow read the mixes' inverse RMS (summed as
         // their gate prologue would) instead of re-reading the rows.
-        FMix(States(cur), DF(L.attn_res_query), nq, mixed,
-             msg ? xinv : nullptr);
-        for (int j = 0; j < 3; ++j)
-          inp[j] = {mixed + (is_swa ? 0 : j) * kEmbd, nq * kEmbd};
+        FMix(States(cur), DF(L.attn_res_query), nq, mixed, msg ? xinv : nullptr,
+             m16);
+        for (int j = 0; j < 3; ++j) {
+          const std::size_t off = (is_swa ? 0 : j) * kEmbd;
+          inp[j] = {m16 ? H16At(mixed, off) : mixed + off, nq * kEmbd};
+        }
       }
     }
     if (msg) {
@@ -996,7 +1117,7 @@ struct Engine::Impl {
         cj.j[j] = {
             inp[j].p,
             inp[j].ld,
-            msg + j * kEmbd,
+            m16 ? H16At(msg, j * kEmbd) : msg + j * kEmbd,
             4 * kEmbd,
             HW(c.down),
             HW(c.gain),
@@ -1006,16 +1127,17 @@ struct Engine::Impl {
             msg_inv ? msg_inv + static_cast<std::size_t>(j) * T : nullptr,
             xinv + static_cast<std::size_t>(is_swa ? 0 : j) * T,
             ctl_half ? 1 : 0};
+        cj.j[j].in16 = m16 ? 1 : 0;
       }
       // The input norms run inside the controllers' apply (same values).
-      if (ctl_half && F.proj && T >= kFusedCtlNormTokens) {
+      if (ctl_half && F.proj) {
         for (int j = 0; j < 3; ++j) {
           cj.j[j].nw = DF(is_swa   ? L.attn_norm
                           : j == 0 ? L.attn_q_inp_norm
                           : j == 1 ? L.attn_k_inp_norm
                                    : L.attn_v_inp_norm);
           // Only the sink projection reads an F32 window-layer input (q's).
-          cj.j[j].nout = is_swa && j ? nullptr : in[j];
+          cj.j[j].nout = f16_only || (is_swa && j) ? nullptr : in[j];
           cj.j[j].nout16 = in16[j];
           const LoopController& c = L.loop[kStreamQ + j];
           cj.j[j].gain4 = HW4(c.gain);
@@ -1089,19 +1211,48 @@ struct Engine::Impl {
         fs::GemmDense(st, D(wt), static_cast<int>(wt.ne[1]),
                       static_cast<int>(wt.ne[0]), a, out, DenseItems());
       };
-      // q and gate fill the GPU; k, v, rel and the skinny projections have
-      // few blocks each and run beside them on the side stream.
-      Check(hipEventRecord(ev_fork, s), "fork");
-      Check(hipStreamWaitEvent(ps, ev_fork, 0), "fork");
-      mm(ps, L.attn_k, a_k, Kb);
-      mm(ps, L.attn_v, a_v, Vb);
-      mm(ps, L.attn_rel, a_q, Rb);
-      if (F.tiny_pad)
-        SkinnyProj(ps, L, F, is_swa, iq, ik, iv);
-      Check(hipEventRecord(ev_join, ps), "join");
-      mm(s, L.attn_q, a_q, Qb);
-      mm(s, L.attn_gate, a_q, Gb);
-      Check(hipStreamWaitEvent(s, ev_join, 0), "join");
+      const fs::GemmItems items = DenseItems();
+      auto is_q8 = [](const TensorRef& t) {
+        return static_cast<int>(t.type) == 8 && t.ne[0] == kEmbd;
+      };
+      const bool q8 = is_q8(L.attn_q) && is_q8(L.attn_gate) &&
+                      is_q8(L.attn_rel) && is_q8(L.attn_k) && is_q8(L.attn_v);
+      if (items.tile == 256 && q8) {
+        // One launch for the five products (the small ones alone fill few
+        // blocks); the skinny products run beside it.
+        if (F.tiny_pad) {
+          Check(hipEventRecord(ev_fork, s), "fork");
+          Check(hipStreamWaitEvent(ps, ev_fork, 0), "fork");
+          const void* const a16[3] = {a_q, a_k, a_v};
+          SkinnyProj(ps, L, F, is_swa, iq, ik, iv, a16);
+          Check(hipEventRecord(ev_join, ps), "join");
+        }
+        const fs::DenseJob jobs[5] = {
+            {D(L.attn_q), static_cast<int>(L.attn_q.ne[1]), a_q, Qb},
+            {D(L.attn_gate), static_cast<int>(L.attn_gate.ne[1]), a_q, Gb},
+            {D(L.attn_k), static_cast<int>(L.attn_k.ne[1]), a_k, Kb},
+            {D(L.attn_v), static_cast<int>(L.attn_v.ne[1]), a_v, Vb},
+            {D(L.attn_rel), static_cast<int>(L.attn_rel.ne[1]), a_q, Rb}};
+        fs::GemmDenseMulti(s, jobs, 5, items);
+        if (F.tiny_pad)
+          Check(hipStreamWaitEvent(s, ev_join, 0), "join");
+      } else {
+        // q and gate fill the GPU; k, v, rel and the skinny projections have
+        // few blocks each and run beside them on the side stream.
+        Check(hipEventRecord(ev_fork, s), "fork");
+        Check(hipStreamWaitEvent(ps, ev_fork, 0), "fork");
+        mm(ps, L.attn_k, a_k, Kb);
+        mm(ps, L.attn_v, a_v, Vb);
+        mm(ps, L.attn_rel, a_q, Rb);
+        if (F.tiny_pad) {
+          const void* const a16[3] = {a_q, a_k, a_v};
+          SkinnyProj(ps, L, F, is_swa, iq, ik, iv, a16);
+        }
+        Check(hipEventRecord(ev_join, ps), "join");
+        mm(s, L.attn_q, a_q, Qb);
+        mm(s, L.attn_gate, a_q, Gb);
+        Check(hipStreamWaitEvent(s, ev_join, 0), "join");
+      }
     } else {
       G(L.attn_q, iq, kEmbd, Qb, kQ, T);
       G(L.attn_k, ik, kEmbd, Kb, kKV, T);
@@ -1126,6 +1277,9 @@ struct Engine::Impl {
     const float conv_scale =
         1.0f / std::sqrt(static_cast<float>((is_swa ? 1 : 2) * 4 + 1));
     float* cs = slot.conv;
+    const int skip = need_from > 0 && msg == nullptr && ubatch_cps == nullptr
+                         ? std::max(0, std::min(need_from, T - 3) - 6)
+                         : 0;
 
     // C/D. clips, KV write, attention
     {
@@ -1163,6 +1317,7 @@ struct Engine::Impl {
       pa.eps = cfg->rms_eps;
       pa.tau_floor = static_cast<float>(cfg->log_scale_floor);
       pa.tau_alpha = cfg->log_scale_alpha;
+      pa.qfrom = skip;
       fs::AttnPrefill(s, pa);
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
@@ -1179,10 +1334,42 @@ struct Engine::Impl {
       kk::ConvStateUpdate(s, Kb, cs + kConvOffK * 3, T, kKV);
       kk::ConvStateUpdate(s, Vb, cs + kConvOffV * 3, T, kKV);
     }
+    // Rows [skip, T) from here: the residual states are offset, T shrinks
+    // (and the dense GEMM items with it) until the end of the layer.
+    const int full_T = T;
+    const std::size_t soff = static_cast<std::size_t>(skip) * kEmbd;
+    auto shift = [&](std::ptrdiff_t d) {
+      cur += d;
+      AO += d;
+      for (float*& b : blocks)  // the spare ones too: the swaps below
+        b += d;                 // move them into cur and AO
+      for (void*& b : blocks16)
+        b = static_cast<std::uint16_t*>(b) + d;
+    };
+    if (skip > 0) {
+      shift(static_cast<std::ptrdiff_t>(soff));
+      T = full_T - skip;
+      UploadDenseItems();
+    }
+    struct Restore {
+      std::function<void()> f;
+      ~Restore() { f(); }
+    } restore{[&] {
+      if (skip > 0) {
+        shift(-static_cast<std::ptrdiff_t>(soff));
+        T = full_T;
+      }
+    }};
     if (F.oproj) {
       fs::GemmDense(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, DenseItems());
     } else {
       G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
+    }
+    if constexpr (Adapted) {
+      if (F.oproj)
+        ss.lora_->AddFp16(AttentionSite(ip), p_ob16, AOp, T, s);
+      else
+        ss.lora_->Add(AttentionSite(ip), Ob, AOp, T, s);
     }
     // E. residual / block bookkeeping
     if (ubatch_cps != nullptr) {
@@ -1206,6 +1393,8 @@ struct Engine::Impl {
       // the attention output. Nothing before this point writes `cur`, so
       // swapping buffers replaces two copies.
       std::swap(cur, blocks[nblocks++]);
+      fs::CvtF16(s, blocks[nblocks - 1], blocks16[nblocks - 1],
+                 static_cast<std::size_t>(T) * kEmbd);
       std::swap(cur, AO);
     }
     // ffn_inp = cur
@@ -1218,8 +1407,10 @@ struct Engine::Impl {
     if (!msg) {
       fs::MixJob mj{};
       kk::MixStates st = States(cur);
-      for (int i = 0; i < st.n; ++i)
+      for (int i = 0; i < st.n; ++i) {
+        mj.sh[mj.n] = st.h16[i];
         mj.st[mj.n++] = st.ptr[i];
+      }
       mj.query = DF(L.ffn_res_query);
       mj.nq = 1;
       mj.ntok = T;
@@ -1229,7 +1420,8 @@ struct Engine::Impl {
       fs::Mix(s, mj, cfg->rms_eps);
       h_done = true;
     } else {
-      FMix(States(cur), DF(L.ffn_res_query), 1, mixf, msg ? xinv : nullptr);
+      FMix(States(cur), DF(L.ffn_res_query), 1, mixf, msg ? xinv : nullptr,
+           m16);
     }
     if (msg) {
       const LoopController& c = L.loop[kStreamFfn];
@@ -1237,7 +1429,7 @@ struct Engine::Impl {
       cj.n = 1;
       cj.j[0] = {mixf,
                  kEmbd,
-                 msg + 3 * kEmbd,
+                 m16 ? H16At(msg, 3 * kEmbd) : msg + 3 * kEmbd,
                  4 * kEmbd,
                  HW(c.down),
                  HW(c.gain),
@@ -1247,7 +1439,8 @@ struct Engine::Impl {
                  msg_inv ? msg_inv + 3 * static_cast<std::size_t>(T) : nullptr,
                  xinv,
                  ctl_half ? 1 : 0};
-      if (ctl_half && F.moe >= 0 && T >= kFusedCtlNormTokens) {
+      cj.j[0].in16 = m16 ? 1 : 0;
+      if (ctl_half && F.moe >= 0) {
         cj.j[0].nw = DF(L.ffn_norm);
         cj.j[0].nout = h;
         cj.j[0].nout16 = p_h16;
@@ -1263,7 +1456,7 @@ struct Engine::Impl {
                   cfg->rms_eps, F.moe >= 0 ? p_h16 : nullptr);
 
     // G. MoE
-    if (Moe(L, lf[ip], side)) {
+    if (Moe<Adapted>(L, lf[ip], side, ss.lora_.get(), ExpertSite(ip))) {
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
           if (cp.conv == nullptr)
@@ -1271,11 +1464,12 @@ struct Engine::Impl {
           float* dst =
               cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
           fs::MoeTailStateCapture(s, ye, cs + kConvOffFfn * 3,
-                                  dst + kConvOffFfn * 3, cp.local_t, kEmbd);
+                                  dst + kConvOffFfn * 3, cp.local_t, kEmbd,
+                                  wts);
         }
       }
       fs::MoeTail(s, ye, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), cur, T,
-                  kEmbd, 1.0f / std::sqrt(5.0f));
+                  kEmbd, 1.0f / std::sqrt(5.0f), wts);
     } else {
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
@@ -1297,7 +1491,9 @@ struct Engine::Impl {
   /// Work items of a dense GEMM over the T tokens of the running ubatch (tiles
   /// of 64 tokens). Tokens per dense GEMM item: long ubatches use the 128-token
   /// kernel.
-  int DenseTile() const { return T >= kWideTileTokens ? 128 : 64; }
+  int DenseTile() const {
+    return T >= kTile256Tokens ? 256 : T >= kWideTileTokens ? 128 : 64;
+  }
   fs::GemmItems DenseItems() {
     const int tile = DenseTile();
     return {dn_nitems, dn_ie, dn_is, dn_in, (T + tile - 1) / tile, tile};
@@ -1330,11 +1526,15 @@ struct Engine::Impl {
   /// The routed experts of the ubatch. True: the fast kernels left the per-slot
   /// rows in `ye` (the caller fuses their sum into the tail, MoeTail); false:
   /// the sum is in `moe`.
+  template<bool Adapted>
   bool Moe(const LayerWeights& L, const LayerFast& F,
-           const std::function<void()>& side) {
+           const std::function<void()>& side,
+           const ::gufo::hip::DeviceLoraPlan* plan, std::size_t site) {
     const int E = static_cast<int>(cfg->n_expert),
               K = static_cast<int>(cfg->n_expert_used);
     const int nff = static_cast<int>(cfg->n_ff_expert);
+    // F32 rows: the router from h's F16 copy raised the mean KL against the
+    // CPU reference from 1.573e-3 to 1.625e-3 (expert choices at near ties).
     fs::RouterPrefill(s, HW(L.ffn_gate_inp), h, rlog, T, ctl_half);
     if (K == 8 && E == 128)
       fs::TopkPrefill(s, rlog, DF(L.exp_probs_b), ids_d, wts, T,
@@ -1344,7 +1544,7 @@ struct Engine::Impl {
                      cfg->expert_weights_scale);
     const int P = T * K;
     if (F.moe >= 0) {
-      const int tile = T >= 512 ? 128 : 32;
+      const int tile = T >= kTile256Tokens ? 256 : T >= 512 ? 128 : 32;
       const int max_items = (P + tile - 1) / tile + E;
       fs::MoeRoute(s, ids_d, wts, P, tile, mws);  // h's F16 copy is in p_h16
       if (side)
@@ -1359,9 +1559,15 @@ struct Engine::Impl {
       fs::MoeDownPrefill(s, F.moe, tile, D(L.ffn_down_exps),
                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr,
                          p_act16, ye, mws, max_items, kEmbd);
+      // `ye` holds unweighted F16 pair rows; MoeTail applies the weights.
+      if constexpr (Adapted)
+        plan->AddIndexedFp16(site, p_act16, ye, P, {ids_d, nullptr, mws.pair},
+                             s);
       return true;
     }
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
+    if (side)
+      side();
     kk::MoeGemm(s, static_cast<int>(L.ffn_gate_up_exps.type),
                 D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E,
                 L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr, h,
@@ -1371,6 +1577,8 @@ struct Engine::Impl {
                 kEmbd, nff, E,
                 L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr, act, nff, 0,
                 sorted_d, off_d, ye, kEmbd, P);
+    if constexpr (Adapted)
+      plan->AddIndexed(site, act, ye, P, {ids_d, nullptr, nullptr}, s);
     kk::MoeCombine(s, ye, wts, moe, kEmbd, T, K);
     return false;
   }
@@ -1436,7 +1644,9 @@ struct Engine::Impl {
     return d_blk[nblk_alloc++];
   }
 
-  void DLayer(int ip, int slot_idx, const float* msg, int bucket_ctx) {
+  template<bool Adapted>
+  void DLayer(int ip, int slot_idx, const float* msg, int bucket_ctx,
+              const ::gufo::hip::DeviceLoraPlan* plan) {
     const LayerWeights& L = w->layers[ip];
     const LayerFast& F = lf[ip];
     const bool swa = !L.is_global;
@@ -1545,19 +1755,23 @@ struct Engine::Impl {
         ps.in[i] = in_idx[i];
       }
       if (fuse_tiny) {
-        auto add = [&](const TensorRef& t, int in, float* y, int rows, int ys) {
-          ps.tw[ps.tn] = D(t);
-          ps.ttype[ps.tn] = static_cast<int>(t.type);
+        auto add = [&](const TensorRef& t, const float* f32, int in, float* y,
+                       int rows, int ys) {
+          // Q8_0 rows are read from their F32 copy (the decode kernels take
+          // F32 / F16 / BF16 only).
+          const bool q8 = static_cast<int>(t.type) == kk::kTQ8_0;
+          ps.tw[ps.tn] = q8 ? static_cast<const void*>(f32) : D(t);
+          ps.ttype[ps.tn] = q8 ? kk::kTF32 : static_cast<int>(t.type);
           ps.trows[ps.tn] = rows;
           ps.tin[ps.tn] = in;
           ps.ty[ps.tn] = y;
           ps.tys[ps.tn] = ys;
           ++ps.tn;
         };
-        add(L.attn_sink_proj, 0, d_sink, 24, 24);
+        add(L.attn_sink_proj, F.sink_f, 0, d_sink, 24, 24);
         if (!swa) {
-          add(L.attn_k_conv_proj, three ? 1 : 0, d_dyn, 32, 64);
-          add(L.attn_v_conv_proj, three ? 2 : 0, d_dyn + 32, 32, 64);
+          add(L.attn_k_conv_proj, F.kconv_f, three ? 1 : 0, d_dyn, 32, 64);
+          add(L.attn_v_conv_proj, F.vconv_f, three ? 2 : 0, d_dyn + 32, 32, 64);
         }
       }
       const int ni = three ? 3 : 1;
@@ -1591,9 +1805,11 @@ struct Engine::Impl {
     } else if (F.tiny) {
       fs::TinyJobs tj{};
       tj.n = 0;
-      auto add = [&](const TensorRef& t, const float* x, float* y, int rows) {
-        tj.w[tj.n] = D(t);
-        tj.type[tj.n] = static_cast<int>(t.type);
+      auto add = [&](const TensorRef& t, const float* f32, const float* x,
+                     float* y, int rows) {
+        const bool q8 = static_cast<int>(t.type) == kk::kTQ8_0;
+        tj.w[tj.n] = q8 ? static_cast<const void*>(f32) : D(t);
+        tj.type[tj.n] = q8 ? kk::kTF32 : static_cast<int>(t.type);
         tj.x[tj.n] = x;
         tj.y[tj.n] = y;
         tj.rows[tj.n] = rows;
@@ -1601,10 +1817,10 @@ struct Engine::Impl {
         tj.ys[tj.n] = (y == d_sink) ? 24 : 64;
         ++tj.n;
       };
-      add(L.attn_sink_proj, iq, d_sink, 24);
+      add(L.attn_sink_proj, F.sink_f, iq, d_sink, 24);
       if (!swa) {
-        add(L.attn_k_conv_proj, ik, dynK, 32);
-        add(L.attn_v_conv_proj, iv, dynV, 32);
+        add(L.attn_k_conv_proj, F.kconv_f, ik, dynK, 32);
+        add(L.attn_v_conv_proj, F.vconv_f, iv, dynV, 32);
       }
       fs::Tiny(ds, tj, nb);
     } else {
@@ -1686,6 +1902,27 @@ struct Engine::Impl {
       aa.ws_tok = static_cast<int>(kMaxSplit * 8 * 12);
       if (!verify_mode) {
         fs::KvAttnDecode(ds, ka, aa, nb);
+      } else if (!verify_one_session && !swa) {
+        // Several sessions on a global visit: each session's rows read its
+        // K/V once (per row, a 32K context's global visits cost ~5 ms a
+        // row). The split workspace packed by the step's splits holds
+        // kChunk * kMaxSplit / nsplit rows per launch.
+        aa.ws_tok = aa.nsplit * 8 * 12;
+        const int per = std::max(
+            1, kChunk * static_cast<int>(kMaxSplit) / std::max(1, aa.nsplit));
+        for (int c0 = 0; c0 < nb; c0 += per) {
+          const int cn = std::min(per, nb - c0);
+          const std::size_t o = static_cast<std::size_t>(c0);
+          fs::AttnArgs ac = aa;
+          ac.slot = aa.slot + o * 48;
+          ac.pos = aa.pos + o;
+          ac.q = aa.q + o * kSProj;
+          ac.r = aa.r + o * kSProj;
+          ac.gate = aa.gate + o * kSProj;
+          ac.sink = aa.sink + o * 24;
+          ac.out = aa.out + o * kQ;
+          fs::AttnDecodeSegs(ds, ac, cn, VRows() + c0);
+        }
       } else {
         for (int c0 = 0; c0 < nb; c0 += kChunk) {
           const int cn = std::min(kChunk, nb - c0);
@@ -1717,6 +1954,8 @@ struct Engine::Impl {
                      std::min(kChunk, nb - c0));
     else
       GenericG(L.attn_output, d_ob, d_ao);
+    if constexpr (Adapted)
+      plan->Add(AttentionSite(ip), d_ob, d_ao, nb, ds);
     {
       fs::ConvResidArgs ca{};
       ca.x = d_ao;
@@ -1837,7 +2076,15 @@ struct Engine::Impl {
                   D(L.ffn_down_exps), kEmbd, nff, E,
                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act, nff,
                   0, sorted_d, off_d, ye, kEmbd, 8);
+      if constexpr (Adapted)
+        plan->AddIndexed(ExpertSite(ip), act, ye, 8, {d_ids8, nullptr, nullptr},
+                         ds);
       kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, 1, 8);
+    }
+    if constexpr (Adapted) {
+      if (F.moe >= 0)
+        plan->AddIndexed(ExpertSite(ip), d_act8, d_moe_part, 8 * nb,
+                         {d_ids8, d_wts8, nullptr}, ds);
     }
     {
       fs::ConvResidArgs ca{};
@@ -1857,7 +2104,9 @@ struct Engine::Impl {
   }
 
   /// Enqueues the whole decode step on `ds` (captured or run directly).
-  void BuildDecode(int bucket_ctx) {
+  template<bool Adapted = false>
+  void BuildDecode(int bucket_ctx,
+                   const ::gufo::hip::DeviceLoraPlan* plan = nullptr) {
     float* cur = d_cur;
     pend.on = false;
     // the visits in order (DLayer prefetches the next one's weights)
@@ -1874,12 +2123,14 @@ struct Engine::Impl {
       d_visits.push_back({ip, false});
     kk::EmbedRows(ds, static_cast<int>(w->token_embd.type), D(w->token_embd),
                   kEmbd, d_step, nb, cur, kEmbd);
+    if constexpr (Adapted)
+      plan->AddEmbedding(kEmbeddingSite, d_step, cur, nb, ds);
     kk::RmsNorm(ds, cur, kEmbd, DS(w->token_embd_norm), cur, kEmbd, kEmbd, nb,
                 cfg->rms_eps);
     nblk_alloc = 0;
     d_ns = 0;
     for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip)
-      DLayer(ip, ip, nullptr, bucket_ctx);
+      DLayer<Adapted>(ip, ip, nullptr, bucket_ctx, plan);
     FlushPending();
     Check(hipMemcpyAsync(d_prelude, cur, nb * kEmbd * 4,
                          hipMemcpyDeviceToDevice, ds),
@@ -1905,7 +2156,7 @@ struct Engine::Impl {
       for (int ip = static_cast<int>(cfg->core_start);
            ip < static_cast<int>(cfg->core_end); ++ip) {
         if (pass == 0) {
-          DLayer(ip, ip, nullptr, bucket_ctx);
+          DLayer<Adapted>(ip, ip, nullptr, bucket_ctx, plan);
         } else {
           if (ip == static_cast<int>(cfg->core_start)) {
             // The messages of every core layer of this pass come from the same
@@ -1924,16 +2175,16 @@ struct Engine::Impl {
           const int slot = static_cast<int>(cfg->n_phys) +
                            (pass - 1) * core_len +
                            (ip - static_cast<int>(cfg->core_start));
-          DLayer(
+          DLayer<Adapted>(
               ip, slot,
               d_msgs + static_cast<std::size_t>(ip - cfg->core_start) * kSCtl,
-              bucket_ctx);
+              bucket_ctx, plan);
         }
       }
     }
     for (int ip = static_cast<int>(cfg->core_end);
          ip < static_cast<int>(cfg->n_phys); ++ip)
-      DLayer(ip, ip, nullptr, bucket_ctx);
+      DLayer<Adapted>(ip, ip, nullptr, bucket_ctx, plan);
     DMix(cur, DS(w->output_res_query), 1, d_mixf);
     kk::RmsNorm(ds, d_mixf, kEmbd, DS(w->output_norm), d_hn, kEmbd, kEmbd, nb,
                 cfg->rms_eps);
@@ -2024,10 +2275,11 @@ struct Engine::Impl {
     return true;
   }
 
-  void Decode(Session& ss, std::int32_t token, std::vector<float>* out) {
+  void Decode(Session& ss, std::int32_t token, std::vector<float>* out,
+              std::exception_ptr* failure = nullptr) {
     Session* sp = &ss;
     std::vector<float>* op = out;
-    DecodeN(&sp, &token, &op, 1);
+    DecodeN(&sp, &token, &op, 1, nullptr, nullptr, {}, nullptr, failure);
   }
 
   void LaunchLinearSample(std::span<const Engine::LinearSample> linear, int n) {
@@ -2066,6 +2318,17 @@ struct Engine::Impl {
           "ls out");
   }
 
+  // The traversal has consumed its token IDs. Reuse those words as the
+  // finite-logit sentinels and read them at the step's existing completion.
+  void CheckAdaptedRows(const ::gufo::hip::DeviceLoraPlan& plan, int rows,
+                        std::uint32_t* status) {
+    auto* ids = reinterpret_cast<std::uint32_t*>(d_step);
+    plan.check_logits(logits_d, ids, rows, cfg->n_vocab_text, ds);
+    Check(hipMemcpyAsync(status, ids, rows * sizeof(*ids),
+                         hipMemcpyDeviceToHost, ds),
+          "LoRA logit status");
+  }
+
   /// One decode step of `n` (<= kMaxB) distinct sessions, one token each, as
   /// one graph launch: the weights are read once for all tokens.
   void DecodeN(Session* const* sess, const std::int32_t* tokens,
@@ -2073,7 +2336,24 @@ struct Engine::Impl {
                std::int32_t* step_argmax = nullptr,
                const bool* pinned = nullptr,
                std::span<const Engine::LinearSample> linear = {},
-               std::int32_t* step_sampled = nullptr) {
+               std::int32_t* step_sampled = nullptr,
+               std::exception_ptr* failures = nullptr,
+               BatchSelection selection = BatchSelection::Validate) {
+    if (selection == BatchSelection::Adapted ||
+        (selection == BatchSelection::Validate && sess[0]->adapted()))
+      DecodeNImpl<true>(sess, tokens, outs, n, step_argmax, pinned, linear,
+                        step_sampled, failures);
+    else
+      DecodeNImpl<false>(sess, tokens, outs, n, step_argmax, pinned, linear,
+                         step_sampled, failures);
+  }
+
+  template<bool Adapted>
+  void DecodeNImpl(Session* const* sess, const std::int32_t* tokens,
+                   std::vector<float>* const* outs, int n,
+                   std::int32_t* step_argmax, const bool* pinned,
+                   std::span<const Engine::LinearSample> linear,
+                   std::int32_t* step_sampled, std::exception_ptr* failures) {
     nb = n;
     int maxpos = 0;
     std::int32_t step[2 * kMaxB] = {};
@@ -2095,14 +2375,22 @@ struct Engine::Impl {
                            ds),
             "slot table");
     const int key = ctx * 128 + n + (decode_prefetch ? (1 << 29) : 0);
-    auto it = graphs.find(key);
-    if (it == graphs.end() && failed_graphs.count(key) == 0)
-      it = CaptureGraph(ctx, key);
-    if (it != graphs.end()) {
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
+    std::uint32_t status[kMaxB];
+    if constexpr (Adapted) {
+      auto* plan = sess[0]->lora_.get();
+      const ::gufo::hip::DeviceLoraPlan::Submission submission{*plan, ds};
+      BuildDecode<true>(ctx, plan);
+      CheckAdaptedRows(*plan, n, status);
     } else {
-      BuildDecode(ctx);  // capture was invalidated (see CaptureGraph): run this
-                         // step eagerly; a failed key is not retried
+      auto it = graphs.find(key);
+      if (it == graphs.end() && failed_graphs.count(key) == 0)
+        it = CaptureGraph(ctx, key);
+      if (it != graphs.end()) {
+        Check(hipGraphLaunch(it->second, ds), "graph launch");
+      } else {
+        BuildDecode(ctx);  // capture was invalidated (see CaptureGraph): run
+                           // this step eagerly; a failed key is not retried
+      }
     }
     const std::size_t V = cfg->n_vocab_text;
     for (int b = 0; b < n; ++b) {
@@ -2142,13 +2430,21 @@ struct Engine::Impl {
       dsp->InjectRows(ds, std::span<const Drafter::Rows>(rows, n));
     }
     Check(hipStreamSynchronize(ds), "decode sync");
+
     if (step_argmax != nullptr)
       std::memcpy(step_argmax, h_amax, static_cast<std::size_t>(n) * 4);
     if (!linear.empty() && step_sampled != nullptr)
       std::memcpy(step_sampled, h_ls_out, static_cast<std::size_t>(n) * 4);
+    // Advance every finite lane before a failed lane without a failure slot
+    // throws, so the outcome does not depend on lane order.
     for (int b = 0; b < n; ++b)
-      sess[b]->pos_ += 1;
+      if (!Adapted || status[b] != UINT32_MAX)
+        sess[b]->pos_ += 1;
     nb = 1;
+    if constexpr (Adapted)
+      for (int b = 0; b < n; ++b)
+        if (status[b] == UINT32_MAX)
+          ::gufo::hip::ReportNonfiniteLora(failures ? &failures[b] : nullptr);
   }
 
   /// One verification step: for each of `ng` distinct sessions, counts[g]
@@ -2161,7 +2457,24 @@ struct Engine::Impl {
                const std::int32_t* tokens, std::span<const float>* out,
                std::int32_t* argmax,
                std::span<const Engine::LinearSample> linear = {},
-               std::int32_t* sampled = nullptr) {
+               std::int32_t* sampled = nullptr,
+               std::exception_ptr* failures = nullptr,
+               BatchSelection selection = BatchSelection::Validate) {
+    if (selection == BatchSelection::Adapted ||
+        (selection == BatchSelection::Validate && sess[0]->adapted()))
+      VerifyNImpl<true>(sess, counts, ng, tokens, out, argmax, linear, sampled,
+                        failures);
+    else
+      VerifyNImpl<false>(sess, counts, ng, tokens, out, argmax, linear, sampled,
+                         failures);
+  }
+
+  template<bool Adapted>
+  void VerifyNImpl(Session* const* sess, const int* counts, int ng,
+                   const std::int32_t* tokens, std::span<const float>* out,
+                   std::int32_t* argmax,
+                   std::span<const Engine::LinearSample> linear,
+                   std::int32_t* sampled, std::exception_ptr* failures) {
     int n = 0;
     std::int32_t step[3 * kMaxB] = {};
     int maxpos = 0;
@@ -2201,16 +2514,24 @@ struct Engine::Impl {
     const int key = ctx * 128 + n + (ng > 1 ? (1 << 28) : 0) +
                     (decode_prefetch ? (1 << 29) : 0);
     const int fkey = -key;  // failed verification captures
-    auto it = vgraphs.find(key);
-    if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
-      it = CaptureGraph(ctx, key);
-      if (it == vgraphs.end())
-        failed_graphs.insert(fkey);
+    std::uint32_t status[kMaxB];
+    if constexpr (Adapted) {
+      auto* plan = sess[0]->lora_.get();
+      const ::gufo::hip::DeviceLoraPlan::Submission submission{*plan, ds};
+      BuildDecode<true>(ctx, plan);
+      CheckAdaptedRows(*plan, n, status);
+    } else {
+      auto it = vgraphs.find(key);
+      if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
+        it = CaptureGraph(ctx, key);
+        if (it == vgraphs.end())
+          failed_graphs.insert(fkey);
+      }
+      if (it != vgraphs.end())
+        Check(hipGraphLaunch(it->second, ds), "graph launch");
+      else
+        BuildDecode(ctx);
     }
-    if (it != vgraphs.end())
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
-    else
-      BuildDecode(ctx);
     const std::size_t V = cfg->n_vocab_text;
     if (out != nullptr) {
       Check(
@@ -2228,6 +2549,21 @@ struct Engine::Impl {
     if (!linear.empty() && sampled != nullptr)
       LaunchLinearSample(linear, n);
     Check(hipStreamSynchronize(ds), "verify sync");
+    if constexpr (Adapted) {
+      // Drop every failed lane's rows before a lane without a failure slot
+      // throws, so none of them can commit.
+      bool failed[kMaxB] = {};
+      for (int lane = 0, row = 0; lane < ng; row += counts[lane++]) {
+        auto* end = status + row + counts[lane];
+        failed[lane] = std::find(status + row, end, UINT32_MAX) != end;
+        if (failed[lane])
+          sess[lane]->verify_rows_ = 0;
+      }
+      for (int lane = 0; lane < ng; ++lane)
+        if (failed[lane])
+          ::gufo::hip::ReportNonfiniteLora(failures ? &failures[lane]
+                                                    : nullptr);
+    }
     if (argmax != nullptr)
       std::memcpy(argmax, h_amax, static_cast<std::size_t>(n) * 4);
     if (!linear.empty() && sampled != nullptr)
@@ -2269,6 +2605,7 @@ struct Engine::Impl {
   }
 
   // ---- one ubatch ----
+  template<bool Adapted>
   void Ubatch(Session& ss, std::span<const std::int32_t> tok, int first_idx,
               bool last_ubatch, const LogitsSink& sink,
               YieldRun* yr = nullptr) {
@@ -2280,6 +2617,8 @@ struct Engine::Impl {
           "token copy");
     kk::EmbedRows(s, static_cast<int>(w->token_embd.type), D(w->token_embd),
                   kEmbd, tok_d, T, cur, kEmbd);
+    if constexpr (Adapted)
+      ss.lora_->AddEmbedding(kEmbeddingSite, tok_d, cur, T, s);
     kk::RmsNorm(s, cur, kEmbd, DF(w->token_embd_norm), cur, kEmbd, kEmbd, T,
                 cfg->rms_eps);
     for (const InputRows& r :
@@ -2299,7 +2638,7 @@ struct Engine::Impl {
     UploadDenseItems();
     int visit = 0;
     for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) {
-      Layer(ss, ip, ip, nullptr);
+      Layer<Adapted>(ss, ip, ip, nullptr);
       Tap(visit++, "l_out");
       MaybeYield(yr, true);
     }
@@ -2311,9 +2650,12 @@ struct Engine::Impl {
       if (pass > 0) {
         // The previous pass's core blocks and end state become the message bank
         // (buffer swaps).
-        for (int i = prelude_n + 1; i < nblocks; ++i)
+        for (int i = prelude_n + 1; i < nblocks; ++i) {
+          std::swap(blocks16[i], bank16[bank_n]);
           std::swap(blocks[i], bank[bank_n++]);
+        }
         std::swap(cur, bankout);
+        fs::CvtF16(s, bankout, bankout16, static_cast<std::size_t>(T) * kEmbd);
         kk::Copy(s, prelude, cur, T * kEmbd);
         nblocks = prelude_n;
       }
@@ -2325,14 +2667,18 @@ struct Engine::Impl {
         Check(hipEventRecord(ev_bank, s), "msgs");
         Check(hipStreamWaitEvent(ps, ev_bank, 0), "msgs");
         kk::MixStates st{};
-        for (int i = 0; i < bank_n; ++i)
+        for (int i = 0; i < bank_n; ++i) {
+          st.h16[st.n] = bank16[i];
           st.ptr[st.n++] = bank[i];
+        }
+        st.h16[st.n] = bankout16;
         st.ptr[st.n++] = bankout;
         // Long ubatches also take the messages' inverse RMS from the mix
         // (the controllers' gates then skip that half of their prologue); on
         // short ones the longer side-stream chain would delay the next layer.
         kk::Mix(ps, st, msgq[il], 4, kEmbd, T, mbuf[b], cfg->rms_eps,
-                T >= kMsgInvTokens ? minv[b] : nullptr);
+                T >= kMsgInvTokens ? minv[b] : nullptr,
+                Msg16() ? mbuf[b] : nullptr);
         Check(hipEventRecord(ev_msg[b], ps), "msgs");
       };
       if (pass > 0)
@@ -2342,7 +2688,7 @@ struct Engine::Impl {
         const int b = (ip - static_cast<int>(cfg->core_start)) & 1;
         const bool more = ip + 1 < static_cast<int>(cfg->core_end);
         if (pass == 0) {
-          Layer(ss, ip, ip, nullptr);
+          Layer<Adapted>(ss, ip, ip, nullptr);
         } else {
           Check(hipStreamWaitEvent(s, ev_msg[b], 0), "msgs");
           // The other buffer was read by the previous layer, which is queued
@@ -2351,7 +2697,7 @@ struct Engine::Impl {
                            (pass - 1) * core_len +
                            (ip - static_cast<int>(cfg->core_start));
           msg_inv = T >= kMsgInvTokens ? minv[b] : nullptr;
-          Layer(ss, ip, slot, mbuf[b], [&] {
+          Layer<Adapted>(ss, ip, slot, mbuf[b], [&] {
             if (more)
               launch_msgs(ip + 1);
           });
@@ -2362,9 +2708,15 @@ struct Engine::Impl {
           launch_msgs(ip + 1);
       }
     }
+    // The last layer's outputs are read only by the head (rows from
+    // draft_from, or the last row) and by the convolution histories.
+    int need_last = 0;
+    if (!sink && !eng->tap_ && (ubatch_cps == nullptr || ubatch_cps->empty()))
+      need_last = dsp && draft_from < T ? draft_from : last_ubatch ? T - 1 : T;
     for (int ip = static_cast<int>(cfg->core_end);
          ip < static_cast<int>(cfg->n_phys); ++ip) {
-      Layer(ss, ip, ip, nullptr);
+      Layer<Adapted>(ss, ip, ip, nullptr, {},
+                     ip + 1 == static_cast<int>(cfg->n_phys) ? need_last : 0);
       Tap(visit++, "l_out");
       if (visit < 48)
         MaybeYield(yr,
@@ -2381,33 +2733,38 @@ struct Engine::Impl {
           has_at_end = true;
       }
     }
-    if (!last_ubatch && !sink && !dsp && !has_cps)
+    const bool inject = dsp && draft_from < T;
+    if (!last_ubatch && !sink && !inject && !has_cps)
       return;
 
-    // output: attention-residual mix, norm, lm head, soft cap, crop
-    const bool need_all = dsp || sink || has_interior;
-    const int out_n = need_all ? T : 1;
-    const std::size_t out_off =
-        need_all ? 0 : static_cast<std::size_t>(T - 1) * kEmbd;
+    // output: attention-residual mix, norm, lm head, soft cap, crop; hn holds
+    // rows [out_from, T)
+    const bool need_all = sink || has_interior;
+    const int out_from = need_all ? 0 : inject ? draft_from : T - 1;
+    const int out_n = T - out_from;
+    const std::size_t out_off = static_cast<std::size_t>(out_from) * kEmbd;
     {
       kk::MixStates st = States(cur);
-      for (int i = 0; i < st.n; ++i)
+      for (int i = 0; i < st.n; ++i) {
         st.ptr[i] += out_off;
+        if (st.h16[i])
+          st.h16[i] = static_cast<const std::uint16_t*>(st.h16[i]) + out_off;
+      }
       kk::Mix(s, st, DF(w->output_res_query), 1, kEmbd, out_n, mixf,
               cfg->rms_eps, nullptr);
     }
     kk::RmsNorm(s, mixf, kEmbd, DF(w->output_norm), hn, kEmbd, kEmbd, out_n,
                 cfg->rms_eps);
-    if (dsp) {
-      CaptureFeature(s, hn, T, 3, p_feat);
-      std::vector<Drafter::InjectCapture> dcaps;
-      if (has_interior) {
-        for (const auto& cp : *ubatch_cps)
-          if (cp.draft_f != nullptr)
-            dcaps.push_back({cp.local_t - 1, cp.draft_f});
-      }
-      dsp->Inject(s, ss.draft_, p_feat, static_cast<std::size_t>(pos0), T,
-                  dcaps);
+    if (inject) {
+      CaptureFeatureP(
+          s, hn + static_cast<std::size_t>(draft_from - out_from) * kEmbd,
+          T - draft_from, 3);
+      for (const auto& [a, b] : draft_ranges)
+        dsp->InjectPrefill16(
+            s, ss.draft_,
+            p_feat16 + static_cast<std::size_t>(a - draft_from) *
+                           Drafter::kFeatureFloats,
+            static_cast<std::size_t>(pos0 + a), b - a);
       if (!last_ubatch && !sink && !has_cps)
         return;
     }
@@ -2421,6 +2778,10 @@ struct Engine::Impl {
                            hipMemcpyDeviceToHost, s),
             "logits copy");
       Check(hipStreamSynchronize(s), "logits sync");
+      if constexpr (Adapted)
+        if (std::ranges::any_of(*host,
+                                [](float v) { return !std::isfinite(v); }))
+          ::gufo::hip::ReportNonfiniteLora(nullptr);
     };
     std::vector<float> host;
     if (sink) {
@@ -2475,8 +2836,7 @@ struct Engine::Impl {
         ss.logits_stale_ = false;
       }
     } else {
-      chunk(hn + static_cast<std::size_t>(need_all ? T - 1 : 0) * kEmbd, 1,
-            &host);
+      chunk(hn + static_cast<std::size_t>(T - 1 - out_from) * kEmbd, 1, &host);
       ss.logits_ = std::move(host);
       ss.logits_stale_ = false;
     }
@@ -2485,6 +2845,18 @@ struct Engine::Impl {
 
 // ---------------------------------------------------------------------------------------------
 Session::~Session() = default;
+
+bool Session::SameSelection(const Session& other) const {
+  return active_lease_ == other.active_lease_ ||
+         ::gufo::hip::DeviceLoraPlan::Compatible(lora_.get(),
+                                                 other.lora_.get());
+}
+
+std::span<const std::uint8_t> Session::selection_identity() const {
+  if (!lora_)
+    return {};
+  return lora_->identity;
+}
 
 const std::vector<float>& Session::logits() const {
   if (logits_stale_) {
@@ -2535,6 +2907,50 @@ void Session::PrepareRestore(std::size_t rows) {
 }
 
 Engine::~Engine() = default;
+
+ext::TextLoraRegistration Engine::RegisterLora(const std::string& path) {
+  const auto& c = config();
+  std::vector<lora::TextSite> sites;
+  for (std::uint32_t block = 0; block < c.n_phys; ++block) {
+    const auto prefix = "blk." + std::to_string(block);
+    sites.push_back({prefix + ".attn_output.weight",
+                     static_cast<std::uint32_t>(AttentionSite(block)),
+                     lora::TextLayout::Dense,
+                     std::uint64_t{c.n_head} * c.head_dim, c.n_embd});
+    sites.push_back({prefix + ".ffn_down_exps.weight",
+                     static_cast<std::uint32_t>(ExpertSite(block)),
+                     lora::TextLayout::ExpertStack, c.n_ff_expert, c.n_embd,
+                     c.n_expert});
+  }
+  sites.push_back({"token_embd.weight", kEmbeddingSite,
+                   lora::TextLayout::Embedding, c.n_vocab, c.n_embd});
+  return ::gufo::hip::RegisterDeviceLora(
+      impl_->lora_model, path,
+      reader_->GetMetadataString("general.architecture").value_or(""), sites);
+}
+
+const ::gufo::hip::DeviceLoraModel& Engine::lora_model() const {
+  return impl_->lora_model;
+}
+
+bool Engine::InstallLora(
+    Session& session,
+    std::shared_ptr<const ext::TextLoraSelection> selection) const {
+  if (!selection && !session.lora_)
+    return false;
+  const bool changed = ::gufo::hip::DeviceLoraPlan::Install(
+      session.lora_, session.retired_lora_, impl_->lora_model,
+      kEmbeddingSite + 1, std::move(selection));
+  // Rows verified under the old selection must not commit under the new one.
+  if (changed)
+    session.verify_rows_ = 0;
+  // The alias identifies this batch selection while its owner counts leases.
+  if (session.lora_)
+    session.active_lease_ = {active_leases_, session.lora_->selection.get()};
+  else
+    session.active_lease_.reset();
+  return changed;
+}
 
 std::unique_ptr<Engine> Engine::Create(
     std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
@@ -2617,7 +3033,7 @@ Engine::StateLayout Engine::DeclareState() const {
   StateLayout layout;
   auto& state = layout.state;
   const std::size_t kv_row = static_cast<std::size_t>(kKV) * 2;  // f16
-  const std::size_t ring = 1024 + ubatch_;
+  const std::size_t ring = ring_rows();
   for (int i = 0; i < 48; ++i) {
     const int phys = i < 24 ? i : 6 + (i - 24) % 12;
     if (weights_.config.global_layer[phys]) {
@@ -2636,30 +3052,25 @@ Engine::StateLayout Engine::DeclareState() const {
   layout.logits =
       state.Fixed(static_cast<std::size_t>(weights_.config.n_vocab_text) * 4);
   if (impl_ != nullptr && impl_->dsp) {
-    for (int l = 0; l < 3; ++l) {
-      if (Drafter::WindowLayer(l)) {
-        layout.dk[l] = state.Fixed(kv_row * ring);
-        layout.dv[l] = state.Fixed(kv_row * ring);
-      } else {
-        layout.dk[l] =
-            state.Context({.row_bytes = kv_row, .rows = max_context_});
-        layout.dv[l] =
-            state.Context({.row_bytes = kv_row, .rows = max_context_});
-      }
+    for (int l = 0; l < Drafter::kLayers; ++l) {
+      layout.dk[l] = state.Fixed(kv_row * ring);
+      layout.dv[l] = state.Fixed(kv_row * ring);
     }
-    layout.df = state.Fixed(2304 * 4);
+    layout.df = state.Fixed(2304 * 4);  // unused (DSpark's Markov vector)
   }
   return layout;
 }
 
 std::size_t Engine::session_bytes() const {
-  return DeclareState().state.Bytes(mem::StateBytes::kSize);
+  const auto count =
+      mem::DemandMapped() ? mem::StateBytes::kPages : mem::StateBytes::kSize;
+  return DeclareState().state.Bytes(count);
 }
 
 std::size_t Engine::demand_mapped_bytes() const {
   if (!mem::DemandMapped())
     return 0;
-  return DeclareState().state.ContextBytes(mem::StateBytes::kSize);
+  return DeclareState().state.ContextBytes(mem::StateBytes::kPages);
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
@@ -2674,7 +3085,7 @@ std::unique_ptr<Session> Engine::NewSession() {
     throw std::runtime_error("inkling2: session state: " + error);
   const auto& state = *s->state_;
   s->bytes_ = state.allocated_bytes();
-  const std::size_t ring = 1024 + ubatch_;
+  const std::size_t ring = ring_rows();
   fs::SlotEntry host[48];
   for (int i = 0; i < 48; ++i) {
     const int phys = i < 24 ? i : 6 + (i - 24) % 12;
@@ -2694,14 +3105,11 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->dlogits_ = state.data<float>(layout.logits);
   s->vocab_ = weights_.config.n_vocab_text;
   if (impl_->dsp) {
-    for (int l = 0; l < 3; ++l) {
+    for (int l = 0; l < Drafter::kLayers; ++l) {
       s->draft_.k[l] = state.data(layout.dk[l]);
       s->draft_.v[l] = state.data(layout.dv[l]);
-      s->draft_.cap[l] = Drafter::WindowLayer(l) ? ring : max_context_;
-      if (!Drafter::WindowLayer(l)) {
-        s->regions_.push_back(state.region(layout.dk[l]));
-        s->regions_.push_back(state.region(layout.dv[l]));
-      }
+      s->draft_.cap[l] = ring;
+      s->draft_.window[l] = true;
     }
     s->draft_.f = state.data<float>(layout.df);
   }
@@ -2721,6 +3129,7 @@ void Engine::Reset(Session& s) {
       Check(hipMemset(sl.conv, 0, kConvChannels * 3 * 4), "conv reset");
   }
   s.pos_ = 0;
+  s.verify_rows_ = 0;
   s.logits_.clear();
   s.logits_stale_ = false;
   s.draft_.valid = 0;
@@ -2728,17 +3137,34 @@ void Engine::Reset(Session& s) {
   s.draft_.f_pos = static_cast<std::size_t>(-1);
 }
 
+bool Engine::uses_generic_loop_messages() const {
+  const auto& c = config();
+  if (c.n_passes > 1)
+    for (auto ip = c.core_start; ip + 1 < c.core_end; ++ip)
+      if (impl_->lf[ip].moe < 0)
+        return true;
+  return false;
+}
+
 bool Engine::batch_capable() const {
   return impl_->BatchCapable();
 }
 
 void Engine::DecodeBatch(std::span<Session* const> sessions,
-                         std::span<const std::int32_t> tokens) {
+                         std::span<const std::int32_t> tokens,
+                         std::span<std::exception_ptr> failures,
+                         BatchSelection selection) {
+  if (!failures.empty() && failures.size() != sessions.size())
+    throw std::invalid_argument("inkling2: bad row outcome count");
   if (sessions.size() != tokens.size() || sessions.size() > kMaxDecodeBatch)
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
+  const bool check_selection = selection == BatchSelection::Validate &&
+                               sessions.size() > 1 && HasActiveLora();
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     Session& s = *sessions[i];
+    if (check_selection && !s.SameSelection(*sessions.front()))
+      throw std::invalid_argument("inkling2: mixed selections in decode batch");
     for (std::size_t j = 0; j < i; ++j)
       if (sessions[j] == &s)
         throw std::runtime_error("inkling2: duplicate session in decode batch");
@@ -2759,11 +3185,23 @@ void Engine::DecodeBatch(std::span<Session* const> sessions,
     for (std::size_t i = 0; i < sessions.size(); ++i)
       outs[i] = &sessions[i]->logits_;
     impl_->DecodeN(sessions.data(), tokens.data(), outs,
-                   static_cast<int>(sessions.size()));
+                   static_cast<int>(sessions.size()), nullptr, nullptr, {},
+                   nullptr, failures.empty() ? nullptr : failures.data(),
+                   selection);
     return;
   }
-  for (std::size_t i = 0; i < sessions.size(); ++i)
-    impl_->Decode(*sessions[i], tokens[i], &sessions[i]->logits_);
+  // Without failure slots, every finite lane still advances before the first
+  // nonfinite lane's failure is rethrown, as in the batched path.
+  std::exception_ptr first;
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    std::exception_ptr lane;
+    impl_->Decode(*sessions[i], tokens[i], &sessions[i]->logits_,
+                  failures.empty() ? &lane : &failures[i]);
+    if (lane && !first)
+      first = lane;
+  }
+  if (first)
+    std::rethrow_exception(first);
 }
 
 void Engine::DecodeBatchRows(std::span<Session* const> sessions,
@@ -2771,15 +3209,23 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
                              std::span<const bool> host,
                              std::span<const float>* rows, std::int32_t* argmax,
                              std::span<const LinearSample> linear,
-                             std::int32_t* sampled) {
+                             std::int32_t* sampled,
+                             std::span<std::exception_ptr> failures,
+                             BatchSelection selection) {
+  if (!failures.empty() && failures.size() != sessions.size())
+    throw std::invalid_argument("inkling2: bad row outcome count");
   if (!batch_capable() || sessions.empty() ||
       sessions.size() != tokens.size() || host.size() != sessions.size() ||
       sessions.size() > kMaxDecodeBatch ||
       (!linear.empty() && linear.size() != sessions.size()))
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
+  const bool check_selection = selection == BatchSelection::Validate &&
+                               sessions.size() > 1 && HasActiveLora();
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     Session& s = *sessions[i];
+    if (check_selection && !s.SameSelection(*sessions.front()))
+      throw std::invalid_argument("inkling2: mixed selections in decode batch");
     for (std::size_t j = 0; j < i; ++j)
       if (sessions[j] == &s)
         throw std::runtime_error("inkling2: duplicate session in decode batch");
@@ -2801,7 +3247,7 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
     pinned[i] = host[i];
   impl_->DecodeN(sessions.data(), tokens.data(), outs,
                  static_cast<int>(sessions.size()), argmax, pinned, linear,
-                 sampled);
+                 sampled, failures.data(), selection);
   if (rows != nullptr)
     *rows = {impl_->h_rows, sessions.size() * weights_.config.n_vocab_text};
 }
@@ -2838,12 +3284,21 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
                          std::span<const std::int32_t> tokens,
                          std::span<const float>* logits, std::int32_t* argmax,
                          std::span<const LinearSample> linear,
-                         std::int32_t* sampled) {
+                         std::int32_t* sampled,
+                         std::span<std::exception_ptr> failures,
+                         BatchSelection selection) {
+  if (!failures.empty() && failures.size() != sessions.size())
+    throw std::invalid_argument("inkling2: bad row outcome count");
   const std::lock_guard lock(mutex_);
+  const bool check_selection = selection == BatchSelection::Validate &&
+                               sessions.size() > 1 && HasActiveLora();
   std::size_t total = 0;
   if (sessions.empty() || sessions.size() != counts.size())
     throw std::runtime_error("inkling2: bad verification batch");
   for (std::size_t g = 0; g < sessions.size(); ++g) {
+    if (check_selection && !sessions[g]->SameSelection(*sessions.front()))
+      throw std::invalid_argument(
+          "inkling2: mixed selections in verification batch");
     for (std::size_t h = 0; h < g; ++h)
       if (sessions[h] == sessions[g])
         throw std::runtime_error(
@@ -2852,7 +3307,7 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
       throw std::runtime_error("inkling2: bad verification width");
     total += counts[g];
   }
-  if (total != tokens.size() ||
+  if ((total > 1 && !batch_capable()) || total != tokens.size() ||
       total > (sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows) ||
       (!linear.empty() && linear.size() != total))
     throw std::runtime_error("inkling2: bad verification width");
@@ -2872,7 +3327,8 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
     row0 += counts[g];
   }
   impl_->VerifyN(sessions.data(), cnt, static_cast<int>(sessions.size()),
-                 tokens.data(), logits, argmax, linear, sampled);
+                 tokens.data(), logits, argmax, linear, sampled,
+                 failures.data(), selection);
 }
 
 void Engine::ReadVerifyRows(std::size_t first, std::size_t count,
@@ -2949,7 +3405,7 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
   const auto& w = weights_;
   if (static_cast<int>(w.token_embd.type) != kk::kTQ8_0 || !I.head_fast) {
     if (error)
-      *error = "DSpark needs the Q8_0 token embedding and LM head";
+      *error = "DFlash2 needs the Q8_0 token embedding and LM head";
     return false;
   }
   Drafter::Target t{};
@@ -2964,9 +3420,13 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
     return false;
   {
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    if (I.p_feat == nullptr)
-      I.p_feat =
-          I.NewBuf(static_cast<std::size_t>(ubatch_) * Drafter::kFeatureFloats);
+    // F16 features and the dense injection's scratch
+    if (I.p_feat16 == nullptr)
+      I.p_feat16 = reinterpret_cast<_Float16*>(I.NewBuf(
+          static_cast<std::size_t>(ubatch_) * Drafter::kFeatureFloats / 2));
+    d->SetPrefillScratch(
+        I.NewBuf(Drafter::PrefillScratchFloats(static_cast<int>(ubatch_))),
+        static_cast<int>(ubatch_));
     if (I.cp_draft_f == nullptr)
       I.cp_draft_f = I.NewBuf(kMaxPassCheckpoints * kEmbd);
   }
@@ -2974,6 +3434,9 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
   I.DropGraphs();
   I.dsp = std::move(d);
   weight_bytes_ += I.dsp->weight_bytes();
+  // window rings hold the drafter's windows too
+  ring_window_ = std::max<std::uint32_t>(
+      1024, static_cast<std::uint32_t>(Drafter::kWindow));
   return true;
 }
 
@@ -2981,8 +3444,12 @@ bool Engine::has_drafter() const {
   return impl_->dsp != nullptr;
 }
 
+const Drafter* Engine::drafter() const {
+  return impl_->dsp.get();
+}
+
 bool Engine::DraftReady(const Session& s) const {
-  return impl_->dsp != nullptr && Drafter::Ready(s.draft_, s.pos_);
+  return impl_->dsp != nullptr && impl_->dsp->Ready(s.draft_, s.pos_);
 }
 
 int Engine::Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
@@ -3072,15 +3539,18 @@ bool Engine::CanCaptureInPass(std::size_t offset, std::size_t consumed,
                               std::size_t boundary) const {
   if (consumed == 0 || boundary <= offset || boundary >= offset + consumed)
     return false;
-  const std::size_t u_idx = (boundary - offset - 1) / ubatch_;
-  const std::size_t u_start = offset + u_idx * ubatch_;
-  const std::size_t u_end = std::min(offset + consumed, u_start + ubatch_);
+  // The pass holding `boundary`: the passes Forward runs over `consumed`.
+  std::size_t u_end = offset + NextPass(consumed);
+  while (u_end < boundary)
+    u_end += NextPass(offset + consumed - u_end);
   if (boundary == u_end)
     return true;
   // Every sliding-window ring holds `ring_rows()` rows; rows needed at
-  // `boundary` start at `FirstChunkRow` (256-row chunks covering 1024 window
-  // rows). They stay intact at `u_end` iff `u_end - first_chunk <= ring_rows`.
-  constexpr std::size_t kWin = 1024, kChunk = 256;
+  // `boundary` start at `FirstChunkRow` (256-row chunks covering the longest
+  // window). They stay intact at `u_end` iff `u_end - first_chunk <=
+  // ring_rows`.
+  constexpr std::size_t kChunk = 256;
+  const std::size_t kWin = ring_window_;
   const std::size_t first_chunk =
       boundary <= kWin ? 0 : ((boundary - kWin) / kChunk) * kChunk;
   return u_end - first_chunk <= ring_rows();
@@ -3116,7 +3586,9 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
   Impl::YieldRun* yr = nullptr;
   if (yield != nullptr &&
       ((yield->groups >= 2 && yield->yield) || yield->cancelled)) {
-    const std::size_t ubatches = (tokens.size() + ubatch_ - 1) / ubatch_;
+    std::size_t ubatches = 0;
+    for (std::size_t d = 0; d < tokens.size(); d += NextPass(tokens.size() - d))
+      ++ubatches;
     run.spec = yield;
     run.lock = &lock;
     run.total = ubatches * 48;
@@ -3138,10 +3610,12 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
   impl_->input_rows = rows;
   std::size_t done = 0;
   std::size_t next_cp = 0;
+  const std::size_t start_pos = s.pos_;
   while (done < tokens.size()) {
-    const std::size_t n = std::min<std::size_t>(ubatch_, tokens.size() - done);
+    const std::size_t n = NextPass(tokens.size() - done);
     const std::size_t u_start = s.pos_;
     const std::size_t u_end = u_start + n;
+    const std::size_t cp_from = next_cp;  // checkpoints at or after u_start
     std::vector<Impl::UbatchCheckpoint> u_cps;
     std::size_t n_interior = 0;
     while (next_cp < checkpoints.size() && checkpoints[next_cp] <= u_end) {
@@ -3204,20 +3678,72 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     if (s.hooks_ != nullptr)
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + n);
     s.BackRows(s.pos_, s.pos_ + n);
-    // Record drafter first position after gap-restart check for this ubatch.
-    const std::size_t draft_first =
-        impl_->dsp ? ((u_start > s.draft_.valid || u_start < s.draft_.first)
-                          ? u_start
-                          : s.draft_.first)
-                   : 0;
+    // The windowed drafter reads only the rows within its window before a
+    // checkpoint or the end of the pass: the ubatch injects those ranges
+    // (after a skipped row the context restarts, and every window it is read
+    // through is whole: the same drafts).
+    std::vector<std::pair<int, int>> ranges;  // ubatch rows, ascending
+    if (impl_->dsp) {
+      const std::size_t win = Drafter::kWindow;
+      auto need = [&](std::size_t e) {
+        if (e <= u_start)
+          return;
+        const int a = static_cast<int>(
+            std::max(u_start, e > win ? e - win : 0) - u_start);
+        const int b = static_cast<int>(std::min(u_end, e) - u_start);
+        if (a < b)
+          ranges.emplace_back(a, b);
+      };
+      for (std::size_t c = cp_from; c < checkpoints.size(); ++c)
+        need(checkpoints[c]);
+      need(start_pos + tokens.size());
+      std::sort(ranges.begin(), ranges.end());
+      std::size_t m = 0;
+      for (const auto& r : ranges) {
+        if (m > 0 && r.first <= ranges[m - 1].second)
+          ranges[m - 1].second = std::max(ranges[m - 1].second, r.second);
+        else
+          ranges[m++] = r;
+      }
+      ranges.resize(m);
+    }
+    // The drafter context's first position at the end of the range holding
+    // local row r (each range after a skipped row restarts it).
+    auto draft_first = [&](int r) -> std::size_t {
+      for (const auto& [a, b] : ranges) {
+        if (r < a || r >= b)
+          continue;
+        if (a > 0 || u_start > s.draft_.valid || u_start < s.draft_.first)
+          return u_start + static_cast<std::size_t>(a);
+        return s.draft_.first;
+      }
+      return u_start;  // not reached: a checkpoint's window is injected
+    };
+    std::vector<std::size_t> cp_first;
+    for (const auto& cp : u_cps)
+      cp_first.push_back(impl_->dsp ? draft_first(cp.local_t - 1) : 0);
     impl_->ubatch_cps = u_cps.empty() ? nullptr : &u_cps;
-    impl_->Ubatch(s, tokens.subspan(done, n), static_cast<int>(done),
-                  done + n == tokens.size(), sink, yr);
+    impl_->draft_ranges = std::move(ranges);
+    impl_->draft_from = impl_->draft_ranges.empty()
+                            ? static_cast<int>(n)
+                            : impl_->draft_ranges.front().first;
+    if (s.lora_) {
+      const ::gufo::hip::DeviceLoraPlan::Submission submission{*s.lora_,
+                                                               impl_->s};
+      impl_->Ubatch<true>(s, tokens.subspan(done, n), static_cast<int>(done),
+                          done + n == tokens.size(), sink, yr);
+    } else {
+      impl_->Ubatch<false>(s, tokens.subspan(done, n), static_cast<int>(done),
+                           done + n == tokens.size(), sink, yr);
+    }
     impl_->ubatch_cps = nullptr;
+    impl_->draft_from = 0;
+    impl_->draft_ranges.clear();
     done += n;
     if (!u_cps.empty()) {
       Check(hipStreamSynchronize(impl_->s), "checkpoint sync");
-      for (const auto& cp : u_cps) {
+      for (std::size_t ci = 0; ci < u_cps.size(); ++ci) {
+        const auto& cp = u_cps[ci];
         PrefillCheckpoint pub{};
         pub.position = cp.position;
         pub.valid_end = u_end;
@@ -3225,7 +3751,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
         pub.logits = cp.logits;
         pub.draft_f = cp.draft_f;
         if (impl_->dsp) {
-          pub.draft_first = draft_first;
+          pub.draft_first = cp_first[ci];
           pub.draft_valid = cp.position;
           pub.draft_f_pos = cp.position - 1;
         }

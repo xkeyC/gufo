@@ -1,5 +1,5 @@
 {
-  description = "gufo - Gufo Engine for AMD Strix Halo (gfx1151 GPU)";
+  description = "gufo - Gufo Engine for AMD RDNA 3.5 APUs (gfx1151 Strix Halo, gfx1150 Strix Point)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -7,7 +7,8 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # ROCm 10.1.0 / HIP Clang 24, with gfx1151 binaries on gufo.cachix.org.
+    # ROCm 10.1.0 / HIP Clang 24. gufo.cachix.org serves the math libraries
+    # for the targets the package builds (gfx1150 and gfx1151).
     nixpkgs-rocm10.url = "github:gufo-org/nixpkgs/1a6ba8bc6f744f7a843d025e46bc9911b4b6c37d";
     # Reference ASR/TTS runtime for benchmark comparisons; exposes a
     # ROCm gfx1151 package tuned for Strix Halo.
@@ -55,12 +56,24 @@
         pkgs.${system}.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml
       );
 
+      # The package runs on both RDNA 3.5 parts: Gufo's kernels and the ROCm
+      # math libraries carry gfx1150 (Strix Point) and gfx1151 (Strix Halo)
+      # code objects, and the HIP runtime loads those of the GPU it finds.
+      # Each part's code is compiled exactly as a single-target build would.
+      gpuTargets = [ "gfx1150" "gfx1151" ];
+      rocmRdna35 = forAllSystems (
+        system:
+        pkgs.${system}.rocmPackages.overrideScope (
+          _final: prev: { clr = prev.clr.override { localGpuTargets = gpuTargets; }; }
+        )
+      );
+
       gufoPackages = forAllSystems (
         system:
         pkgs.${system}.callPackage ./.devops/nix/scope.nix {
-          inherit revision;
+          inherit revision gpuTargets;
           rustToolchain = rustToolchains.${system};
-          rocmPackages = pkgs.${system}.rocmPackages.gfx1151;
+          rocmPackages = rocmRdna35.${system};
         }
       );
 
@@ -283,32 +296,52 @@
             fi
           '';
 
+          # rust-toolchain.toml pins the toolchain that builds Gufo; the
+          # workspace rust-version is the oldest one it promises to build with.
+          msrvToolchain = pkgsSys.rust-bin.stable."${
+            (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.rust-version
+          }.0".minimal;
+
           # compileOnly builds what the check compiles and runs nothing, to
           # fill the compiler caches; warm-caches.yml builds it on main. It
-          # renders the check's script unchanged when false.
-          mkRustCheck = { compileOnly ? false }: pkgsSys.runCommand
-            (if compileOnly then "check-rust-compile" else "check-rust") {
-            nativeBuildInputs = [ rustToolchain pkgsSys.stdenv.cc pkgsSys.pkg-config pkgsSys.python3 pkgsSys.sccache pkgsSys.rsync ];
+          # renders the check's script unchanged when false. msrv only
+          # type-checks the workspace with the oldest supported toolchain.
+          mkRustCheck = { compileOnly ? false, msrv ? false }: pkgsSys.runCommand
+            (if msrv then "check-rust-msrv" else if compileOnly then "check-rust-compile" else "check-rust") {
+            nativeBuildInputs = [ (if msrv then msrvToolchain else rustToolchain) pkgsSys.stdenv.cc pkgsSys.pkg-config pkgsSys.python3 pkgsSys.sccache pkgsSys.rsync ];
             buildInputs = [ pkgsSys.libopus ];
             src = mkFilteredSource {
               # One source list: a new workspace member cannot silently miss CI.
               directories = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.members;
               files = [
                 "rust-toolchain.toml"
+                "rustfmt.toml"
                 "Cargo.toml"
                 "Cargo.lock"
                 "tools/ci/check-rust-workspace.py"
                 "tests/tools/check_rust_workspace_test.py"
-              ] ++ map (name: "src/core/${name}/Cargo.toml") (builtins.filter
-                (name: builtins.pathExists (./src/core + "/${name}/Cargo.toml"))
-                (builtins.attrNames (builtins.readDir ./src/core)));
+                "tools/ci/check-rust-abi.py"
+                "tests/tools/check_rust_abi_test.py"
+                # Read by the gufo-eval tests.
+                "tests/fixtures/eval/antirez-ds4.json"
+                "tests/tooling/eval/extractor-fixtures.json"
+              ] ++ builtins.concatMap (parent: map (name: "${parent}/${name}/Cargo.toml") (builtins.filter
+                (name: builtins.pathExists (./. + "/${parent}/${name}/Cargo.toml"))
+                (builtins.attrNames (builtins.readDir (./. + "/${parent}")))))
+                [ "src/protocol" "src/formats" "src/platform" "src/runtime" "src/serving" "src/ext" "src/tooling" ];
             };
           } (cargoSetup + rustCacheSetup + ''
             export HOME=$TMPDIR
             cp -r "$src" source
             chmod -R u+w source
             cd source
-          '' + (if compileOnly then ''
+          '' + (if msrv then ''
+            # The pinned toolchain file would select another version.
+            rm rust-toolchain.toml
+            cargo check --workspace --locked --offline --all-targets
+            mkdir -p $out
+            echo "PASS: Rust workspace builds with ${msrvToolchain.version}" > $out/result.txt
+          '' else if compileOnly then ''
             cargo clippy --workspace --locked --offline --all-targets -- -D warnings
             cargo test --workspace --locked --offline --no-run
             mkdir -p $out
@@ -316,6 +349,8 @@
           '' else ''
             python3 tools/ci/check-rust-workspace.py
             python3 tests/tools/check_rust_workspace_test.py
+            python3 tools/ci/check-rust-abi.py
+            python3 tests/tools/check_rust_abi_test.py
             cargo fmt --all --check
             cargo clippy --workspace --locked --offline --all-targets -- -D warnings
             cargo test --workspace --locked --offline
@@ -345,7 +380,6 @@
               pkgsSys.python3
               pkgsSys.findutils
               pkgsSys.icu
-              pkgsSys.curl
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
@@ -470,7 +504,6 @@
               pkgsSys.git
               (pkgsSys.python3.withPackages (ps: [ ps.jsonschema ps.numpy ]))
               pkgsSys.icu
-              pkgsSys.curl
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
@@ -600,7 +633,7 @@
                 cacheDiskStagingBytes = 512;
               };
               dsparkCmd = mkServe {
-                model = "/var/models/ds4.gguf";
+                model = "/var/models/deepseek41.gguf";
                 speculative = "dspark";
                 dsparkModel = "/var/models/dspark.gguf";
                 draftTokens = 3;
@@ -701,6 +734,7 @@
         {
           format = formatCheck;
           rust = rustCheck;
+          rust-msrv = mkRustCheck { msrv = true; };
           static-analysis = staticAnalysisCheck;
           dependency-inventory = dependencyInventoryCheck;
           docs = docsCheck;
@@ -812,9 +846,6 @@
               };
           # Optional benchmark packages: excluded from Gufo, the default
           # development shell and hosted checks.
-          ds4-reference = pkgs.${system}.callPackage ./.devops/nix/ds4-reference.nix {
-            rocmPackages = pkgs.${system}.rocmPackages.gfx1151;
-          };
           llama-cpp-reference = llamaReferences.${system}.release;
           llama-cpp-mtp-reference = llamaReferences.${system}.mtp;
           # Experimental HRX HIP runtime and Gufo wrapped to run on it; not
@@ -850,6 +881,8 @@
               pkgs.${system}.sox
               pkgs.${system}.rocmPackages.gfx1151.rocprofiler-sdk
               pkgs.${system}.sqlite
+              # The test presets diff Gufo's hashes against OpenSSL.
+              pkgs.${system}.openssl
               # Debugging and repository work. The test presets build
               # RelWithDebInfo with assertions, and contributors commit with
               pkgs.${system}.gdb

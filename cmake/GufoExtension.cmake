@@ -134,18 +134,29 @@ function(gufo_extension)
     message(FATAL_ERROR "extension metadata: duplicate extension name ${name}")
   endif()
   _gufo_json(api "${json}" STRING api_version)
-  if(NOT api MATCHES "^>= ([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
-    message(FATAL_ERROR "extension metadata: api_version must be >= MAJOR.MINOR.REVISION")
+  # A floor, optionally followed by an exclusive upper bound in the same
+  # MAJOR.MINOR series: ">= 0.3.67" or ">= 0.3.67, < 0.3.76".
+  if(NOT api MATCHES "^>= ([0-9]+)\\.([0-9]+)\\.([0-9]+)(, < ([0-9]+)\\.([0-9]+)\\.([0-9]+))?$")
+    message(FATAL_ERROR "extension metadata: api_version must be >= MAJOR.MINOR.REVISION, optionally followed by , < MAJOR.MINOR.REVISION")
   endif()
   set(requested_major "${CMAKE_MATCH_1}")
   set(requested_minor "${CMAKE_MATCH_2}")
   set(requested_revision "${CMAKE_MATCH_3}")
+  set(bounded "${CMAKE_MATCH_4}")
+  set(bound_major "${CMAKE_MATCH_5}")
+  set(bound_minor "${CMAKE_MATCH_6}")
+  set(bound_revision "${CMAKE_MATCH_7}")
+  if(bounded AND (NOT bound_major EQUAL requested_major OR NOT bound_minor EQUAL requested_minor
+                  OR NOT bound_revision GREATER requested_revision))
+    message(FATAL_ERROR "extension metadata: api_version upper bound must be above the floor in the same MAJOR.MINOR series: ${api}")
+  endif()
   string(REPLACE "." ";" runtime_version "${GUFO_EXTENSION_API_VERSION}")
   list(GET runtime_version 0 runtime_major)
   list(GET runtime_version 1 runtime_minor)
   list(GET runtime_version 2 runtime_revision)
   if(NOT GUFO_EXTENSION_METADATA_ONLY AND
-     (NOT requested_major STREQUAL runtime_major OR NOT requested_minor STREQUAL runtime_minor OR requested_revision GREATER runtime_revision))
+     (NOT requested_major STREQUAL runtime_major OR NOT requested_minor STREQUAL runtime_minor OR requested_revision GREATER runtime_revision
+      OR (bounded AND NOT runtime_revision LESS bound_revision)))
     message(FATAL_ERROR "extension metadata: incompatible API version/revision ${api}; runtime ${GUFO_EXTENSION_API_VERSION}")
   endif()
   _gufo_json(version "${json}" STRING version)
@@ -240,7 +251,7 @@ function(gufo_extension)
       _gufo_identifier("${id}" "^[a-z][a-z0-9_-]*$" "provider ID")
       _gufo_identifier("${entry}" "^[A-Za-z_][A-Za-z0-9_]*$" "provider entry")
       _gufo_entry_symbol("${entry}")
-      if(NOT capability MATCHES "^(text_generation|embeddings|speech_recognition|speech_synthesis|image_generation|video_generation|decision|rerank)$")
+      if(NOT capability MATCHES "^(text_generation|embeddings|speech_recognition|speech_synthesis|image_generation|video_generation|decision|rerank|audio_generation|frame_postprocess|object_generation)$")
         message(FATAL_ERROR "extension metadata: unknown capability ${capability}")
       endif()
       get_property(owner GLOBAL PROPERTY "GUFO_EXT_PROVIDER_${id}" SET)
@@ -888,6 +899,9 @@ function(_gufo_provider_constant out json index enabled reason)
   set(capability_video_generation kVideoGeneration)
   set(capability_decision kDecision)
   set(capability_rerank kRerank)
+  set(capability_audio_generation kAudioGeneration)
+  set(capability_frame_postprocess kFramePostprocess)
+  set(capability_object_generation kObjectGeneration)
   foreach(field keys model_ids speculative)
     _gufo_optional(array "${provider}" ${field} "[]")
     _gufo_strings(values "${array}")
@@ -1454,7 +1468,7 @@ endfunction()
 # for each host extension it depends on that exports anything, that
 # extension's identity. A standalone module has the host's identity, so a
 # change to a host extension invalidates only the modules that depend on it.
-# src/cli/extension/modules.cpp computes the same value.
+# src/ext/extension_host/extension_modules.cpp computes the same value.
 function(_gufo_module_build_id out name)
   gufo_extension_build_id(id)
   get_property(depends GLOBAL PROPERTY "GUFO_EXT_${name}_DEPENDS")
@@ -1477,24 +1491,31 @@ endfunction()
 # source surface, the API version, toolchain, ROCm and global compile flags.
 # A module that depends on host extensions adds theirs (_gufo_module_build_id).
 # A module loads only into an executable with the same identity.
+# `<header>=<sha256>` for every SURFACE entry of the source tree at `root`, in
+# SURFACE order.
+function(_gufo_surface_material root out)
+  file(STRINGS "${root}/include/gufo/ext/SURFACE" headers REGEX "^[^#].+")
+  set(material "")
+  foreach(header IN LISTS headers)
+    file(SHA256 "${root}/${header}" digest)
+    string(APPEND material "${header}=${digest}\n")
+  endforeach()
+  set(${out} "${material}" PARENT_SCOPE)
+endfunction()
+
 function(gufo_extension_build_id out)
   get_property(id GLOBAL PROPERTY GUFO_EXTENSION_BUILD_ID)
   if(NOT id)
     include(${CMAKE_CURRENT_FUNCTION_LIST_DIR}/GufoExtensionVersion.cmake)
     set(material "api=${GUFO_EXTENSION_API_VERSION}\n")
-    file(STRINGS "${PROJECT_SOURCE_DIR}/include/gufo/ext/SURFACE" headers REGEX "^[^#].+")
-    # The SDK keeps the private surface headers under its public include.
-    if(NOT DEFINED GUFO_SURFACE_SOURCE_ROOT)
-      set(GUFO_SURFACE_SOURCE_ROOT "${PROJECT_SOURCE_DIR}")
+    # The SDK rewrites its staged headers, so it carries the digests of the
+    # sources they came from (GufoExtensionSdk.cmake).
+    if(DEFINED GUFO_SURFACE_DIGESTS)
+      file(READ "${GUFO_SURFACE_DIGESTS}" surface_material)
+    else()
+      _gufo_surface_material("${PROJECT_SOURCE_DIR}" surface_material)
     endif()
-    foreach(header IN LISTS headers)
-      if(header MATCHES "^include/")
-        file(SHA256 "${PROJECT_SOURCE_DIR}/${header}" digest)
-      else()
-        file(SHA256 "${GUFO_SURFACE_SOURCE_ROOT}/${header}" digest)
-      endif()
-      string(APPEND material "${header}=${digest}\n")
-    endforeach()
+    string(APPEND material "${surface_material}")
     string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
     set(variables CMAKE_SYSTEM_NAME CMAKE_SYSTEM_PROCESSOR CMAKE_BUILD_TYPE
       CMAKE_CXX_COMPILER CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION

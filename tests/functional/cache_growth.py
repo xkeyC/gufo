@@ -34,7 +34,7 @@ def retry_copy_refused(server_log, start, end, prompt_tokens):
                           rf"tokens={prompt_tokens}(?:\s|$)", window)
     # Retention admission refuses a copy once every record or byte is taken:
     # action=1 is refused, reason=1 byte and reason=2 record capacity
-    # (src/cache/retention.hpp).
+    # (src/runtime/cache/retention.hpp).
     admission = re.search(r"schema=component-cache-v1 event=retention action=1 "
                           rf"reason=[12] tokens={prompt_tokens}(?:\s|$)", window)
     return legacy is not None or component is not None or admission is not None
@@ -248,7 +248,7 @@ def check_messages_growth(client, model, checks, chat_result, failures, server_l
                 assert total > previous_total, (total, previous_total)
                 # An unchanged replay reproduces the generated assistant turn,
                 # so reuse must reach past the previous prompt into that turn.
-                # A template that drops earlier turns' thinking (DeepSeek V4,
+                # A template that drops earlier turns' thinking (DeepSeek V4.1,
                 # #670) renders a different turn; reuse then stops at the
                 # previous prompt, as it does without thinking.
                 floor = previous_total + (previous_completion // 2
