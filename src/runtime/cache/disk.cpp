@@ -2750,8 +2750,8 @@ struct DiskStore::Retirement::State {
 };
 DiskStore::Retirement::Retirement() = default;
 DiskStore::Retirement::Retirement(Retirement&&) noexcept = default;
-DiskStore::Retirement& DiskStore::Retirement::operator=(
-    Retirement&&) noexcept = default;
+DiskStore::Retirement& DiskStore::Retirement::operator=(Retirement&&) noexcept =
+    default;
 DiskStore::Retirement::~Retirement() = default;
 void DiskStore::Retirement::Finish() {
   if (!state_)
@@ -2772,9 +2772,9 @@ DiskStore::Retirement DiskStore::TryBeginRetire(CheckpointId id,
   std::optional<Impl::Detached> retired;
   retirement.result_ = impl_->Detach(id, epoch, retired);
   if (retired)
-    retirement.state_ = std::unique_ptr<Retirement::State>(
-        new Retirement::State{impl_.get(), std::move(guard),
-                              std::move(retired)});
+    retirement.state_ =
+        std::unique_ptr<Retirement::State>(new Retirement::State{
+            impl_.get(), std::move(guard), std::move(retired)});
   return retirement;
 }
 void DiskStore::Invalidate(CheckpointId id, std::uint64_t epoch) {
