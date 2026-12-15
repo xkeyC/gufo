@@ -171,6 +171,9 @@ TextPreparedPrompt PrepareQwenPrompt(
           options,
           encoder && has_images ? encoder->identity() : std::string_view{},
           max_context, request.cache_prompt ? &image_cache : nullptr));
+  for (const auto& reason : prompt->unreadable_images)
+    server::Logger::Warn("vision",
+                         "event=image_replaced reason=\"" + reason + "\"");
   const auto cache_prefix = prompt->stable_prefix_tokens;
   if (prompt->images.empty())
     return {std::move(prompt->tokens), {}, cache_prefix};

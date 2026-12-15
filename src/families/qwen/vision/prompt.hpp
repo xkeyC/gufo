@@ -60,6 +60,8 @@ struct Prompt {
   std::vector<std::uint8_t> cache_identity;
   /// The encoder identity `cache_identity` starts with.
   std::string encoder_identity;
+  /// Why each earlier-turn image that did not decode was replaced by text.
+  std::vector<std::string> unreadable_images;
   [[nodiscard]] std::span<const std::uint8_t> IdentityForPrefix(
       std::size_t token_count) const;
 };

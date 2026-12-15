@@ -9,6 +9,7 @@
 #include <iterator>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -26,6 +27,8 @@ using gufo::tokenization::kEndOfText;
 using gufo::tokenization::kImagePad;
 using gufo::tokenization::kImEnd;
 using gufo::tokenization::kImStart;
+using gufo::tokenization::kVisionEnd;
+using gufo::tokenization::kVisionStart;
 
 namespace {
 
@@ -768,6 +771,70 @@ void TestVisionPreparationReadsContentAsText() {
   Expect(rejected, "a prompt longer than the context is rejected");
 }
 
+/// Clients resend the whole conversation, so an earlier image that does not
+/// decode (a truncated tool screenshot, say) would fail every later turn. It
+/// becomes a note in place of its vision span instead; the same image in the
+/// final message is still the sender's error.
+void TestUnreadableHistoryImageBecomesText() {
+  std::vector<std::string> vocab;
+  for (int i = 0; i < 256; ++i)
+    vocab.emplace_back(1, static_cast<char>(i));
+  for (std::string_view token : std::initializer_list<std::string_view>{
+           kImStart, kImEnd, "<think>", "</think>", kVisionStart, kImagePad,
+           kVisionEnd})
+    vocab.emplace_back(token);
+  const std::unordered_map<std::string, gufo::tokenization::TokenId> specials =
+      {{std::string(kImStart), 256},
+       {std::string(kImEnd), 257},
+       {"<think>", 258},
+       {"</think>", 259},
+       {std::string(kVisionStart), 260},
+       {std::string(kImagePad), 261},
+       {std::string(kVisionEnd), 262}};
+  std::string err;
+  auto tokenizer = gufo::tokenization::QwenTokenizer::CreateFromVocabulary(
+      vocab, {}, specials, &err);
+  Expect(tokenizer != nullptr, "Tokenizer initialized: " + err);
+
+  // A JPEG start-of-image marker and nothing a decoder can read.
+  const auto broken = std::make_shared<const std::vector<std::uint8_t>>(
+      std::vector<std::uint8_t>{0xff, 0xd8, 0xff, 0xfe, 0x00, 0x04});
+  using gufo::tokenization::ChatRole;
+  std::vector<gufo::tokenization::ChatMessage> messages = {
+      {ChatRole::kUser, "Look: done", "", ""},
+      {ChatRole::kAssistant, "Seen.", "", ""},
+      {ChatRole::kUser, "And now?", "", ""},
+  };
+  messages[0].images.push_back({6, broken});
+  gufo::tokenization::ChatTemplateOptions opts;
+  opts.enable_thinking = false;
+
+  const auto prepared = gufo::models::qwen::vision::Prepare(
+      *tokenizer, messages, {}, opts, "test-encoder", 4096);
+  Expect(prepared.images.empty() && prepared.unreadable_images.size() == 1,
+         "the unreadable history image is skipped and reported");
+  const auto decoded = tokenizer->Decode(prepared.tokens);
+  Expect(decoded.find("Look: [image could not be decoded: ") !=
+                 std::string::npos &&
+             decoded.find("]done") != std::string::npos,
+         "a note replaces the image where it stood: " + decoded);
+  for (const auto token : {260, 261, 262})
+    Expect(std::ranges::find(prepared.tokens, token) == prepared.tokens.end(),
+           "no vision span is left for the skipped image");
+  Expect(prepared.stable_prefix_tokens <= prepared.tokens.size(),
+         "the stable prefix stays inside the prompt");
+
+  messages.back().images.push_back({0, broken});
+  bool rejected = false;
+  try {
+    (void)gufo::models::qwen::vision::Prepare(*tokenizer, messages, {}, opts,
+                                              "test-encoder", 4096);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  Expect(rejected, "an unreadable image in the final message is rejected");
+}
+
 /// A picture in the message changes the framing the prompt is built from, and
 /// the content around it still reads as text. The preparation walks an
 /// image-bearing prompt in slices, so the helper is asked here with those same
@@ -1372,6 +1439,7 @@ int main() {
   TestNewLiteralTokenDoesNotRetokenizeHistory();
   TestVisionPreparationReadsContentAsText();
   TestEncodeRenderedReadsImageContentAsText();
+  TestUnreadableHistoryImageBecomesText();
   TestChatCorpusConformance();
   TestToolImageRendering();
   TestToolRendering();

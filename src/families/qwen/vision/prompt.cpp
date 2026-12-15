@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
@@ -335,10 +337,7 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   tok_options.add_bos = false;
   tok_options.add_eos = false;
   tok_options.parse_special_tokens = true;
-  const auto append = [&](std::size_t begin, std::size_t end) {
-    auto tokens = tokenization::QwenChatTemplate::EncodeRendered(
-        tokenizer, *rendered, begin, end, content_spans, tok_options,
-        options.dialect);
+  const auto add = [&](const std::vector<tokenization::TokenId>& tokens) {
     if (tokens.size() > max_context - prompt.tokens.size()) {
       // Tokenization stops at the first part that overflows, so the count is
       // a lower bound. The scheduler rejects a prompt that fills the context.
@@ -351,6 +350,19 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
     }
     prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
   };
+  const auto append = [&](std::size_t begin, std::size_t end) {
+    add(tokenization::QwenChatTemplate::EncodeRendered(
+        tokenizer, *rendered, begin, end, content_spans, tok_options,
+        options.dialect));
+  };
+  // An image in an earlier turn that does not decode becomes a short note in
+  // place of its vision span. Chat clients resend the whole history on every
+  // turn, so one corrupt upload or tool screenshot would otherwise fail every
+  // later request of the conversation. The final message still fails: its
+  // sender can fix the image.
+  tokenization::TokenizerOptions note_options = tok_options;
+  note_options.parse_special_tokens = false;
+  const auto* final_message = messages.empty() ? nullptr : &messages.back();
   auto identity = StartIdentity(encoder_identity);
   std::size_t cursor = 0;
   std::size_t index = 0;
@@ -364,11 +376,27 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
       }
       if (index >= offsets.size())
         throw std::logic_error("image rendering lost a part");
+      std::shared_ptr<const core::Image> pixels;
+      try {
+        pixels = image_cache
+                     ? image_cache->Get(image.bytes, image.detail)
+                     : std::make_shared<const core::Image>(ResizeImage(
+                           core::DecodeImage(*image.bytes), image.detail));
+      } catch (const std::invalid_argument& error) {
+        if (&message == final_message)
+          throw;
+        // offsets[index] follows <|vision_start|>; the note replaces the
+        // whole <|vision_start|><|image_pad|><|vision_end|> span.
+        append(cursor, offsets[index] - tokenization::kVisionStart.size());
+        add(tokenizer.Encode(
+            std::string("[image could not be decoded: ") + error.what() + "]",
+            note_options));
+        prompt.unreadable_images.emplace_back(error.what());
+        cursor = offsets[index++] + tokenization::kImagePad.size() +
+                 tokenization::kVisionEnd.size();
+        continue;
+      }
       append(cursor, offsets[index]);
-      auto pixels = image_cache
-                        ? image_cache->Get(image.bytes, image.detail)
-                        : std::make_shared<const core::Image>(ResizeImage(
-                              core::DecodeImage(*image.bytes), image.detail));
       const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
                            pixels->height / kResizeFactor,
                            pixels->width / kResizeFactor};
