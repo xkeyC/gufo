@@ -3174,6 +3174,37 @@ void TestServedModelNamesAreEchoed() {
          "A single served name accepts nothing else");
 }
 
+void TestAcceptAnyModelServesUnknownNames() {
+  FakeBackend backend;
+  backend.names = {"test-model", "additional"};
+  backend.pieces = {"ok"};
+  backend.set_accept_any_model(true);
+  for (const bool stream : {false, true}) {
+    auto response = gufo::server::HandleOpenAiChat(
+        Request(
+            R"({"model":"retired-name","messages":[{"role":"user","content":"hello"}],"stream":)" +
+            std::string(stream ? "true}" : "false}")),
+        backend);
+    Expect(response.status == 200, "An unknown name is served with the model");
+    std::string body = response.body;
+    if (stream)
+      response.streaming_body([&](std::string_view chunk) {
+        body.append(chunk);
+        return true;
+      });
+    Expect(body.find(R"("model":"test-model")") != std::string::npos &&
+               body.find("retired-name") == std::string::npos,
+           "The response names the primary model, not the unknown name");
+  }
+  const auto alias = gufo::server::HandleOpenAiChat(
+      Request(
+          R"({"model":"additional","messages":[{"role":"user","content":"hi"}]})"),
+      backend);
+  Expect(alias.status == 200 &&
+             alias.body.find(R"("model":"additional")") != std::string::npos,
+         "A served alias is still echoed as given");
+}
+
 void TestClientIdentityReachesBackend() {
   FakeBackend backend;
   backend.pieces = {"ok"};
@@ -8260,6 +8291,7 @@ int main() {
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
   TestServedModelNamesAreEchoed();
+  TestAcceptAnyModelServesUnknownNames();
   TestClientIdentityReachesBackend();
   TestStreamingOverloadIsRejectedBeforeHeaders();
   TestInsufficientMemoryExplainsThePromptBudget();

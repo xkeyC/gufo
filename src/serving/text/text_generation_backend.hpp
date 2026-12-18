@@ -321,6 +321,11 @@ public:
   TextGenerationBackend() = default;
   virtual ~TextGenerationBackend() = default;
 
+ private:
+  bool accept_any_model_{false};
+
+ public:
+
   TextGenerationBackend(const TextGenerationBackend&) = delete;
   TextGenerationBackend& operator=(const TextGenerationBackend&) = delete;
   TextGenerationBackend(TextGenerationBackend&&) = delete;
@@ -331,10 +336,26 @@ public:
   [[nodiscard]] virtual std::vector<std::string> model_ids() const {
     return {model_id()};
   }
+  /// True for any of model_ids(), and for every name once
+  /// set_accept_any_model(true) (`--accept-any-model`).
   [[nodiscard]] bool serves_model(std::string_view name) const {
+    return accept_any_model_ || names_model(name);
+  }
+  /// True when `name` is one of model_ids().
+  [[nodiscard]] bool names_model(std::string_view name) const {
     const auto names = model_ids();
     return std::ranges::find(names, name) != names.end();
   }
+  /// The name a response reports for a request that selected `name`: the name
+  /// itself when it is one of model_ids(), else the primary model_id(), as an
+  /// unknown name accepted by `--accept-any-model` is served by the primary.
+  [[nodiscard]] std::string served_name(std::string_view name) const {
+    return names_model(name) ? std::string(name) : model_id();
+  }
+  /// Serve requests that name an unknown model with this model, instead of
+  /// refusing them with 404.
+  void set_accept_any_model(bool accept) { accept_any_model_ = accept; }
+  [[nodiscard]] bool accepts_any_model() const { return accept_any_model_; }
   [[nodiscard]] virtual bool ready() const = 0;
   /// True once a failed generation showed that the execution device can no
   /// longer run work, for example after a GPU reset. The loss is permanent.

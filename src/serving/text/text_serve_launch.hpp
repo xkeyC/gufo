@@ -24,6 +24,8 @@ struct TextServeConfig {
   std::string model;
   ext::TextLoraOptions lora;
   std::vector<std::string> served_model_names;
+  /// `--accept-any-model`: serve unknown model names with this model.
+  bool accept_any_model = false;
   std::uint32_t max_context = 0;
   std::int64_t max_tokens = -1;
   sampling::SamplingConfig sampling;

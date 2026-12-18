@@ -652,6 +652,7 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
     context.services().tp_watch = WatchTpPair(backend);
 #endif
   backend->set_model_ids(std::move(config.served_model_names));
+  backend->set_accept_any_model(config.accept_any_model);
   backend->set_served_artifact(config.model, config.served_version);
   backend->set_sampling_defaults(
       config.max_tokens < 0 ? 0 : static_cast<std::size_t>(config.max_tokens),
@@ -691,6 +692,8 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
     for (std::size_t i = 1; i < ids.size(); ++i)
       served_names += "," + ids[i];
   }
+  if (backend->accepts_any_model())
+    served_names += " accept_any_model=1";
   load_log.Complete(
       "model=" + backend->model_id() +
           " sessions=" + std::to_string(context.server().session_count) +

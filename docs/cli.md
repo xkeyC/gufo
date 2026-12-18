@@ -57,6 +57,7 @@ These server options work with every modality:
 | `--max-request-bytes` | 128 MiB | Largest request body. The images of a chat request may read 3/4 of it, at least 20 MiB. |
 | `--log-level` | `info` | `error`, `warn`, `info` or `debug`; `-v` means `debug`. |
 | `--served-model-name` | per model | The model ID clients send. Repeat it to accept aliases. |
+| `--accept-any-model` | off | `llm` only: serve text requests that name an unknown model instead of returning 404. |
 
 > **Warning:** Anyone who can reach the port can use the model. Read
 > [exposure](server.md#exposure) before listening on anything but localhost.

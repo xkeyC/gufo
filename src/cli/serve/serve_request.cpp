@@ -74,6 +74,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   text.vision_model_path = Native(options.vision_model_path);
   text.served_model_names =
       Strings(options.served_model_names, options.served_model_name_count);
+  text.accept_any_model = options.accept_any_model;
   Set(options.max_context, &text.max_context);
   text.enable_yarn = options.enable_yarn;
   Set(options.max_tokens, &text.max_tokens);

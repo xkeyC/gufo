@@ -164,7 +164,9 @@ job ends. `GET /v1/models` lists the fields each model accepts, and any other fi
 `GET /v1/models` lists the IDs the server answers to. Repeat
 `--served-model-name` to add aliases; the first is the primary name. A request
 for any other model returns 404, or 400 `invalid_model` on audio and video
-routes.
+routes. With `--accept-any-model`, `gufo serve llm` serves a text request
+naming any other model with its own model and reports the primary name in the
+response, so clients configured with an old name keep working.
 
 ## Errors
 

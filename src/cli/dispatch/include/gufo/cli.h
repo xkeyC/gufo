@@ -239,6 +239,8 @@ typedef struct GufoCliServeLlm {
   GufoCliBytes vision_model_path;
   const GufoCliBytes* served_model_names;
   size_t served_model_name_count;
+  /* `--accept-any-model`. */
+  bool accept_any_model;
   GufoCliUnsigned max_context;
   bool enable_yarn;
   GufoCliSigned max_tokens;

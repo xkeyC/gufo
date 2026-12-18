@@ -332,7 +332,8 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     return error;
   output->chat = std::move(decoded.chat);
   output->chat.client_id = request.client_id;
-  output->model = decoded.model.value_or(std::string());
+  // A name --accept-any-model let through is reported as the primary name.
+  output->model = decoded.model ? backend.served_name(*decoded.model) : std::string();
   if (decoded.max_tokens)
     output->max_tokens = *decoded.max_tokens;
   output->sampling = std::move(decoded.sampling);
@@ -868,7 +869,7 @@ HttpResponse CreateCompatibilityResponse(
   const auto run =
       [generation, initial, reasoning, chat, markup,
        model = requested_model.empty() ? backend.model_id()
-                                       : std::string(requested_model),
+                                       : backend.served_name(requested_model),
        stream_log, observe, count = sampling.logprobs,
        timing](const HttpResponse::BodyWriter& writer) -> std::string {
     Output output(model, writer, chat, count);

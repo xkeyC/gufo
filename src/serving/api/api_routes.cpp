@@ -389,12 +389,13 @@ struct CompatibilityAllowances {
 };
 
 // The served name a validated request selected; responses echo it. A request
-// without one, or with an empty one, is answered under the primary name.
+// without one, or with an empty one, is answered under the primary name, and
+// so is one --accept-any-model let through under a name not served.
 std::string RequestedModel(const json::Value& body,
                            const TextGenerationBackend& backend) {
   const auto* model = body.find("model");
   return model != nullptr && model->is_string() && !model->str().empty()
-             ? model->str()
+             ? backend.served_name(model->str())
              : backend.model_id();
 }
 
@@ -978,7 +979,7 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   decoded.chat.client_id = req.client_id;
   return CreateOpenAiResponse(
       req, b, decoded.chat, decoded.max_tokens.value_or(0), decoded.sampling,
-      decoded.stream, decoded.model ? *decoded.model : b.model_id());
+      decoded.stream, decoded.model ? b.served_name(*decoded.model) : b.model_id());
 } catch (const std::length_error& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
              "context_length_exceeded");
@@ -1012,7 +1013,7 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
   decoded.chat.client_id = req.client_id;
   return CreateAnthropicMessage(
       req, b, decoded.chat, decoded.max_tokens.value_or(0), decoded.sampling,
-      decoded.stream, decoded.model ? *decoded.model : b.model_id());
+      decoded.stream, decoded.model ? b.served_name(*decoded.model) : b.model_id());
 } catch (const core::PromptTooLong& error) {
   // Anthropic's wording, which Claude Code answers by compacting the
   // conversation instead of failing the turn.
