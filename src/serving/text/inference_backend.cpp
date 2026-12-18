@@ -182,6 +182,8 @@ struct InferenceBackend::Impl {
     std::uint32_t max_context{0};
     bool supports_images{false};
     ReasoningOptions reasoning_defaults;
+    /// `--reasoning-budget-by-effort`.
+    bool reasoning_budget_by_effort{false};
     std::string model_path;
     std::string build_info;
 #if defined(GUFO_HAS_TP2)
@@ -208,6 +210,26 @@ struct InferenceBackend::Impl {
     std::size_t tp_max_requests{0};
 #endif
   };
+
+  /// The reasoning budget a request runs with: its own or the server's
+  /// (`--reasoning-budget`), else with `--reasoning-budget-by-effort` a share
+  /// of its output limit by effort (ReasoningBudgetForEffort). A request
+  /// without `max_tokens` (0) may write until the context is full.
+  static std::optional<std::size_t> ReasoningBudgetOf(
+      const State& state, const ChatRequest& request, std::size_t max_tokens,
+      std::size_t prompt_tokens) {
+    if (request.reasoning.budget_tokens || !state.reasoning_budget_by_effort)
+      return request.reasoning.budget_tokens;
+    const std::size_t available =
+        state.max_context > prompt_tokens ? state.max_context - prompt_tokens
+                                          : 0;
+    const std::size_t limit =
+        max_tokens == 0 ? available : std::min(max_tokens, available);
+    return ReasoningBudgetForEffort(
+        request.reasoning.effort ? request.reasoning.effort
+                                 : state.reasoning_defaults.effort,
+        limit);
+  }
 
 #if defined(GUFO_HAS_TP2)
   /// One TP2 request on rank 0, from the command that opens it on rank 1 to
@@ -1247,6 +1269,21 @@ void InferenceBackend::set_sampling_defaults(
   impl_->state = std::move(updated);
 }
 
+void InferenceBackend::set_reasoning_budget_by_effort(bool by_effort) {
+  const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+  if (impl_->state == nullptr) {
+    return;
+  }
+  auto updated = std::make_shared<Impl::State>(*impl_->state);
+  updated->reasoning_budget_by_effort = by_effort;
+  impl_->state = std::move(updated);
+}
+
+bool InferenceBackend::reasoning_budget_by_effort() const {
+  const auto state = impl_->Snapshot();
+  return state != nullptr && state->reasoning_budget_by_effort;
+}
+
 void InferenceBackend::set_reasoning_defaults(
     const ReasoningOptions& reasoning) {
   const std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -1306,11 +1343,12 @@ InferenceBackend::Result InferenceBackend::Impl::Chat(
   }
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
-  if (request.reasoning.budget_tokens &&
-      !TextGenerationBackend::IsContent(initial))
+  if (const auto budget = Impl::ReasoningBudgetOf(*state, request, max_tokens,
+                                                  prompt->tokens.size());
+      budget && !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
         state->scheduler->runner().BuildReasoningBudget(
-            *request.reasoning.budget_tokens, prompt->tokens, initial);
+            *budget, prompt->tokens, initial);
   Submission submission;
 #if defined(GUFO_HAS_TP2)
   if (state->control != nullptr) {
@@ -1402,11 +1440,12 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
 
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
-  if (request.reasoning.budget_tokens &&
-      !TextGenerationBackend::IsContent(initial))
+  if (const auto budget = Impl::ReasoningBudgetOf(*state, request, max_tokens,
+                                                  prompt->tokens.size());
+      budget && !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
         state->scheduler->runner().BuildReasoningBudget(
-            *request.reasoning.budget_tokens, prompt->tokens, initial);
+            *budget, prompt->tokens, initial);
   const std::string client_id =
       request.client_id.empty() ? "anonymous" : request.client_id;
   Impl::Submission submission{

@@ -86,6 +86,12 @@ instruction to the model, not a limit. Some models can't switch thinking off
 (Inkling 2 Mini): for them, thinking off selects the lowest effort, and a short
 thought may still come back. The budget forces the end of reasoning
 after that many tokens; `--reasoning-budget` sets the server default.
+`--reasoning-budget-by-effort` instead budgets a request that sets none by its
+effort, as a share of its output limit (`max_tokens`, or the server's
+`--max-tokens`): `max` 50%, `xhigh` 45%, `high` 40%, `medium` 25%, `low` 10%
+and `minimal` 5%, at least 1,024 tokens but never more than half the limit. A
+request without an effort counts as `medium`. The shares are OpenRouter's,
+scaled so that the other half of the limit stays for the answer.
 
 Reasoning comes back separately from the answer: as `reasoning_content` in
 Chat Completions, `reasoning` items in Responses and `thinking` blocks in

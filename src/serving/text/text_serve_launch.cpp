@@ -428,6 +428,11 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
     std::cerr << "Error: --reasoning-budget must be -1 or nonnegative\n";
     return ServeResult{.exit_code = 2};
   }
+  if (config.reasoning_budget_by_effort && config.reasoning_budget >= 0) {
+    std::cerr << "Error: --reasoning-budget and --reasoning-budget-by-effort "
+                 "are exclusive\n";
+    return ServeResult{.exit_code = 2};
+  }
   if (config.reasoning_budget >= 0)
     reasoning_defaults->budget_tokens =
         static_cast<std::size_t>(config.reasoning_budget);
@@ -658,6 +663,7 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
       config.max_tokens < 0 ? 0 : static_cast<std::size_t>(config.max_tokens),
       config.sampling, config.sampling_supplied);
   backend->set_reasoning_defaults(*reasoning_defaults);
+  backend->set_reasoning_budget_by_effort(config.reasoning_budget_by_effort);
   const auto effective_sampling =
       backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
   ChatRequest default_request;
@@ -694,6 +700,8 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
   }
   if (backend->accepts_any_model())
     served_names += " accept_any_model=1";
+  if (backend->reasoning_budget_by_effort())
+    served_names += " reasoning_budget=by_effort";
   load_log.Complete(
       "model=" + backend->model_id() +
           " sessions=" + std::to_string(context.server().session_count) +

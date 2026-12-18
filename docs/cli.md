@@ -110,6 +110,9 @@ Each value is a default; requests can override it.
 - `--reasoning-effort`: `auto`, `minimal`, `low`, `medium`, `high`, `xhigh`
   or `max`. Effort is an instruction to the model, not a token limit.
 - `--reasoning-budget N` (server only): stop thinking after N tokens.
+- `--reasoning-budget-by-effort` (server only): instead budget each request's
+  thinking by its effort, as a share of its output limit
+  ([server](server.md#reasoning-controls)).
 - `--preserve-thinking on|off|auto`: keep earlier turns' reasoning in the
   conversation, at the cost of context.
 

@@ -16,6 +16,7 @@
 // fragment leaves its request or message unchanged, where C++ could have
 // filled part of it (TestFragments).
 #include "src/serving/text/chat_request.hpp"
+#include "src/runtime/model/reasoning.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -934,6 +935,26 @@ const std::vector<Case>& CompatibilityCases() {
   return cases;
 }
 
+// --reasoning-budget-by-effort: shares of the output limit by effort.
+void TestReasoningBudgetForEffort() {
+  using gufo::ReasoningBudgetForEffort;
+  using gufo::ReasoningEffort;
+  const auto check = [](bool ok, const char* what) {
+    if (!ok)
+      throw std::runtime_error(std::string("ReasoningBudgetForEffort: ") + what);
+  };
+  check(ReasoningBudgetForEffort(ReasoningEffort::kMax, 65536) == 32768, "max is half");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kXHigh, 65536) == 29491, "xhigh 45%");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kHigh, 65536) == 26214, "high 40%");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kMedium, 65536) == 16384, "medium 25%");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kLow, 65536) == 6553, "low 10%");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kMinimal, 65536) == 3276, "minimal 5%");
+  check(ReasoningBudgetForEffort(std::nullopt, 65536) == 16384, "no effort counts as medium");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kLow, 4096) == 1024, "at least 1024");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kMinimal, 1500) == 750, "never above half the limit");
+  check(ReasoningBudgetForEffort(ReasoningEffort::kMax, 0) == 0, "no room, no reasoning");
+}
+
 void TestDecoding() {
   for (const auto* cases : {&ChatCases(), &CompatibilityCases()})
     for (const Case& c : *cases)
@@ -1045,6 +1066,7 @@ void TestFragments() {
 
 int main() {
   try {
+    TestReasoningBudgetForEffort();
     TestDecoding();
     TestFragments();
   } catch (const std::exception& error) {

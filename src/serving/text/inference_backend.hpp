@@ -166,6 +166,11 @@ public:
                              sampling::SamplingOverrides supplied =
                                  sampling::SamplingOverrides::All());
   void set_reasoning_defaults(const ReasoningOptions& reasoning);
+  /// `--reasoning-budget-by-effort`: a request that sets no reasoning budget,
+  /// when the server sets none either, gets ReasoningBudgetForEffort() of its
+  /// output limit.
+  void set_reasoning_budget_by_effort(bool by_effort);
+  [[nodiscard]] bool reasoning_budget_by_effort() const;
 
   /// Plain text completion (no chat framing).
   Result complete(std::string_view prompt, std::size_t max_tokens,

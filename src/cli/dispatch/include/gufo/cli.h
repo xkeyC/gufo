@@ -249,6 +249,8 @@ typedef struct GufoCliServeLlm {
   GufoCliString reasoning_effort;
   GufoCliString preserve_thinking;
   GufoCliSigned reasoning_budget;
+  /* `--reasoning-budget-by-effort`. */
+  bool reasoning_budget_by_effort;
   GufoCliBytes speculative_backend;
   GufoCliBytes dflash_model_path;
   GufoCliBytes dspark_model_path;

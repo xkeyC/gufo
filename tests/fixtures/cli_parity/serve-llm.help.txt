@@ -27,10 +27,11 @@ Sampling Defaults:
       --presence-penalty <N>   Generated-token presence penalty (default: model/thinking preset)
 
 Reasoning Defaults:
-      --think <MODE>              Default reasoning mode: on, off, or auto (default: model)
-      --reasoning-effort <LEVEL>  Default effort: auto, minimal, low, medium, high, xhigh, or max
-      --preserve-thinking <MODE>  Replay prior reasoning: on, off, or auto
-      --reasoning-budget <N>      Reasoning tokens before </think> is forced: -1 unlimited, 0 none (default: -1)
+      --think <MODE>                Default reasoning mode: on, off, or auto (default: model)
+      --reasoning-effort <LEVEL>    Default effort: auto, minimal, low, medium, high, xhigh, or max
+      --preserve-thinking <MODE>    Replay prior reasoning: on, off, or auto
+      --reasoning-budget <N>        Reasoning tokens before </think> is forced: -1 unlimited, 0 none (default: -1)
+      --reasoning-budget-by-effort  Budget a request's reasoning by its effort when it sets none: max 50% of its output limit, xhigh 45%, high 40%, medium 25%, low 10%, minimal 5% (at least 1024)
 
 Speculative:
       --speculative <MODE>     HTTP draft backend: dspark, dflash2, mtp, or off
